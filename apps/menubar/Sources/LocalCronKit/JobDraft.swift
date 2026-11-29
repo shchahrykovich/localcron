@@ -19,6 +19,13 @@ public struct JobDraft: Equatable, Sendable {
     public var timeoutMinutes: Int
     public var enabled: Bool
     public var catchUp: Bool
+    /// Monitor (`@always`) only: when its run starts again.
+    public var restartOn: RestartOn
+    /// The most restarts in a row; 0: no limit.
+    public var maxRestarts: Int
+    public var restartDelaySecs: Int
+    /// Exit codes that never start it again: "2, 78".
+    public var stopCodesText: String
     public var note: String
     /// The text of an SVG drawing; "" for the default icon of the kind.
     public var icon: String
@@ -52,6 +59,10 @@ public struct JobDraft: Equatable, Sendable {
         timeoutMinutes = 60
         enabled = true
         catchUp = true
+        restartOn = .always
+        maxRestarts = 0
+        restartDelaySecs = Int(Restart.defaultDelay)
+        stopCodesText = ""
         note = ""
         icon = ""
         iconColors = false
@@ -75,6 +86,11 @@ public struct JobDraft: Equatable, Sendable {
         timeoutMinutes = max(1, Int((Double(job.timeoutSecs) / 60).rounded(.up)))
         enabled = job.enabled
         catchUp = job.catchUp
+        let restart = job.restart ?? Restart()
+        restartOn = restart.on
+        maxRestarts = Int(restart.max ?? 0)
+        restartDelaySecs = Int(restart.delaySecs)
+        stopCodesText = restart.stopCodes.map(String.init).joined(separator: ", ")
         note = job.note
         icon = job.icon ?? ""
         iconColors = job.iconColors
@@ -98,9 +114,34 @@ public struct JobDraft: Equatable, Sendable {
     }
 
     /// The job, or why the form is not complete.
+    /// The schedule makes a monitor: `@always`.
+    public var isMonitor: Bool { schedule.trimmingCharacters(in: .whitespaces).lowercased() == Job.always }
+
+    /// The restart policy of a monitor; nil for the defaults, so the job
+    /// JSON stays as small as the daemon writes it.
+    public func restart() -> Result<Restart?, ApiError> {
+        var codes: [Int32] = []
+        for part in stopCodesText.split(whereSeparator: { $0 == "," || $0 == " " }) {
+            guard let code = Int32(part) else {
+                return .failure(ApiError(code: "invalid", message: "Stop codes are exit codes, like 2, 78. \"\(part)\" is not one."))
+            }
+            if !codes.contains(code) { codes.append(code) }
+        }
+        let restart = Restart(on: restartOn, max: maxRestarts > 0 ? UInt32(maxRestarts) : nil,
+                              delaySecs: UInt64(max(1, restartDelaySecs)), stopCodes: codes)
+        return .success(restart == Restart() ? nil : restart)
+    }
+
     public func job() -> Result<Job, ApiError> {
         guard let id = trimmed(id) else { return .failure(ApiError(code: "invalid", message: "Give the job an id, like weekly-review.")) }
         guard let schedule = trimmed(schedule) else { return .failure(ApiError(code: "invalid", message: "Give a schedule.")) }
+        var restart: Restart?
+        if isMonitor {
+            switch self.restart() {
+            case let .success(r): restart = r
+            case let .failure(e): return .failure(e)
+            }
+        }
         let agent = kind != .shell
         if agent, trimmed(prompt) == nil { return .failure(ApiError(code: "invalid", message: "Write the prompt.")) }
         if !agent, trimmed(command) == nil { return .failure(ApiError(code: "invalid", message: "Write the command.")) }
@@ -145,6 +186,7 @@ public struct JobDraft: Equatable, Sendable {
             timeoutSecs: UInt64(max(1, timeoutMinutes)) * 60,
             enabled: enabled,
             catchUp: catchUp,
+            restart: restart,
             note: note.trimmingCharacters(in: .whitespacesAndNewlines),
             // "" removes a saved icon; nil would keep it.
             icon: icon.isEmpty ? (hadIcon ? "" : nil) : icon,

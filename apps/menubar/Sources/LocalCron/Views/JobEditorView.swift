@@ -149,21 +149,12 @@ struct JobEditorView: View {
             Card(padding: 12) {
                 VStack(alignment: .leading, spacing: 10) {
                     let current = SchedulePreset.matching(draft.schedule)
-                    HStack(spacing: 6) {
-                        ForEach(SchedulePreset.allCases) { preset in
-                            Button {
-                                draft.schedule = preset.schedule(from: draft.schedule)
-                            } label: {
-                                Text(preset.title)
-                                    .font(.system(size: 11, weight: current == preset ? .semibold : .medium))
-                                    .foregroundStyle(current == preset ? Theme.accentSoftText : .primary)
-                                    .lineLimit(1)
-                                    .fixedSize()
-                                    .padding(.horizontal, 7).padding(.vertical, 4)
-                                    .background(current == preset ? Theme.accentSoft : Theme.card, in: Capsule())
-                                    .overlay(Capsule().strokeBorder(current == preset ? Theme.accentFill : Theme.neutralLine, lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
+                    // Two rows when one does not fit.
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 6) { presetButtons(SchedulePreset.allCases, current: current) }
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(spacing: 6) { presetButtons(Array(SchedulePreset.allCases.prefix(4)), current: current) }
+                            HStack(spacing: 6) { presetButtons(Array(SchedulePreset.allCases.dropFirst(4)), current: current) }
                         }
                     }
                     field("Schedule") {
@@ -173,15 +164,73 @@ struct JobEditorView: View {
                     }
                     schedulePreview.padding(.leading, 104)
                     RowDivider()
-                    Toggle(isOn: $draft.catchUp) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("Catch up a missed run").font(.system(size: 12))
-                            hint("When the Mac slept or was off at the time, run once when it wakes.")
+                    if draft.isMonitor {
+                        restartFields
+                    } else {
+                        Toggle(isOn: $draft.catchUp) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Catch up a missed run").font(.system(size: 12))
+                                hint("When the Mac slept or was off at the time, run once when it wakes.")
+                            }
                         }
+                        .toggleStyle(.switch).controlSize(.small)
                     }
-                    .toggleStyle(.switch).controlSize(.small)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func presetButtons(_ presets: [SchedulePreset], current: SchedulePreset?) -> some View {
+        ForEach(presets) { preset in
+            Button {
+                draft.schedule = preset.schedule(from: draft.schedule)
+            } label: {
+                Text(preset.title)
+                    .font(.system(size: 11, weight: current == preset ? .semibold : .medium))
+                    .foregroundStyle(current == preset ? Theme.accentSoftText : .primary)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.horizontal, 7).padding(.vertical, 4)
+                    .background(current == preset ? Theme.accentSoft : Theme.card, in: Capsule())
+                    .overlay(Capsule().strokeBorder(current == preset ? Theme.accentFill : Theme.neutralLine, lineWidth: 1))
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    /// A monitor: when its run starts again after it ended.
+    private var restartFields: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            field("Restart after") {
+                Picker("", selection: $draft.restartOn) {
+                    ForEach(RestartOn.allCases) { Text($0.title).tag($0) }
+                }
+                .labelsHidden().pickerStyle(.segmented).fixedSize()
+            }
+            field("At most") {
+                HStack(spacing: 6) {
+                    Stepper(draft.maxRestarts == 0 ? "No limit" : "\(draft.maxRestarts) in a row",
+                            value: $draft.maxRestarts, in: 0...1000)
+                        .font(.system(size: 12).monospacedDigit())
+                    Spacer()
+                }
+            }
+            field("Wait") {
+                HStack(spacing: 6) {
+                    Stepper("\(draft.restartDelaySecs) s", value: $draft.restartDelaySecs, in: 1...3600)
+                        .font(.system(size: 12).monospacedDigit())
+                    Spacer()
+                }
+            }
+            field("Stop codes") {
+                TextField("", text: $draft.stopCodesText, prompt: Text("Exit codes that never restart, like 2, 78"))
+                    .font(.system(size: 12, design: .monospaced))
+                    .textFieldStyle(.roundedBorder)
+            }
+            hint("The wait doubles with each restart in a row, up to 5 min. A run that stays up 1 min resets the count. "
+                + "When the limit is reached, the monitor stops and you get a message. It has no time limit.")
+                .padding(.leading, 104)
         }
     }
 
@@ -192,7 +241,9 @@ struct JobEditorView: View {
             let times = p.next.compactMap(ApiDate.parse)
             VStack(alignment: .leading, spacing: 4) {
                 Text(p.description).font(.system(size: 12, weight: .medium))
-                if times.isEmpty {
+                if draft.isMonitor {
+                    hint("Runs all the time: it starts when you save it, and again when its run ends.")
+                } else if times.isEmpty {
                     Text("This schedule never runs again.").font(.system(size: 11)).foregroundStyle(Theme.warningText)
                 } else {
                     NextTimesStrip(times: times)
@@ -202,7 +253,8 @@ struct JobEditorView: View {
         case let .failure(e):
             Text(e.localizedDescription).font(.system(size: 11)).foregroundStyle(Theme.dangerText)
         case nil:
-            hint("Cron: minute hour day-of-month month day-of-week, in local time. Once: @at 2026-11-05 09:00, or @in 20m from now.")
+            hint("Cron: minute hour day-of-month month day-of-week, in local time. Once: @at 2026-11-05 09:00, or @in 20m from now. "
+                + "@always: a monitor that runs all the time.")
         }
     }
 
@@ -318,11 +370,13 @@ struct JobEditorView: View {
             SectionLabel("Limits")
             Card(padding: 12) {
                 VStack(alignment: .leading, spacing: 10) {
-                    field("Stop a run after") {
-                        HStack(spacing: 6) {
-                            Stepper("\(draft.timeoutMinutes) min", value: $draft.timeoutMinutes, in: 1...10080)
-                                .font(.system(size: 12).monospacedDigit())
-                            Spacer()
+                    if !draft.isMonitor {
+                        field("Stop a run after") {
+                            HStack(spacing: 6) {
+                                Stepper("\(draft.timeoutMinutes) min", value: $draft.timeoutMinutes, in: 1...10080)
+                                    .font(.system(size: 12).monospacedDigit())
+                                Spacer()
+                            }
                         }
                     }
                     field("On") {

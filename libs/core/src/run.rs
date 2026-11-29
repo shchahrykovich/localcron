@@ -19,6 +19,8 @@ pub enum Trigger {
     /// Someone asked to run the next scheduled time now (`run_job` with
     /// `early`). `due_at` is that time; the schedule goes on after it.
     Early,
+    /// A monitor (`@always`) started again after its run ended.
+    Restart,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -236,7 +236,8 @@ private struct Conversation: View {
     @ViewBuilder private func runButtons(_ job: JobView) -> some View {
         if job.activeRun == nil {
             HStack(spacing: 6) {
-                if let next = ApiDate.parse(job.nextRun) {
+                // A monitor has no next time to take: Run Now starts it.
+                if job.monitor == nil, let next = ApiDate.parse(job.nextRun) {
                     SmallButton("Run Now, Instead of \(Formatting.next(next, now: model.now))") {
                         Task { await model.runNow(job, early: true) }
                     }
@@ -258,7 +259,7 @@ private struct Conversation: View {
             Button("Stop \(active.id)") { Task { await model.cancel(active) } }
         } else {
             Button("Run Now") { Task { await model.runNow(job) } }
-            if let next = ApiDate.parse(job.nextRun) {
+            if job.monitor == nil, let next = ApiDate.parse(job.nextRun) {
                 Button("Run Now, Instead of \(Formatting.next(next, now: model.now))") {
                     Task { await model.runNow(job, early: true) }
                 }

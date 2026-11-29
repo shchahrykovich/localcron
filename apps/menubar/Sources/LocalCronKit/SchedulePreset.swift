@@ -4,7 +4,7 @@
 import Foundation
 
 public enum SchedulePreset: String, CaseIterable, Identifiable, Sendable {
-    case everyDay, weekdays, everyWeek, everyHour, once, in20Minutes
+    case everyDay, weekdays, everyWeek, everyHour, once, in20Minutes, always
 
     public var id: String { rawValue }
 
@@ -16,6 +16,7 @@ public enum SchedulePreset: String, CaseIterable, Identifiable, Sendable {
         case .everyHour: "Every hour"
         case .once: "Once"
         case .in20Minutes: "In 20 min"
+        case .always: "Always on"
         }
     }
 
@@ -35,6 +36,7 @@ public enum SchedulePreset: String, CaseIterable, Identifiable, Sendable {
             let at = calendar.date(bySettingHour: hour, minute: minute, second: 0, of: tomorrow) ?? tomorrow
             return "@at " + Formatting.formatter("yyyy-MM-dd HH:mm", calendar).string(from: at)
         case .in20Minutes: return "@in 20m"
+        case .always: return Job.always
         }
     }
 
@@ -43,6 +45,7 @@ public enum SchedulePreset: String, CaseIterable, Identifiable, Sendable {
         let s = schedule.trimmingCharacters(in: .whitespaces)
         if s.hasPrefix("@at ") { return .once }
         if s.hasPrefix("@in ") { return .in20Minutes }
+        if s.lowercased() == Job.always { return .always }
         let f = s.split(separator: " ").map(String.init)
         guard f.count == 5, f[2] == "*", f[3] == "*", Int(f[0]) != nil else { return nil }
         if f[1] == "*" { return f[4] == "*" ? .everyHour : nil }

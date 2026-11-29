@@ -38,6 +38,7 @@ and issues: <https://github.com/shchahrykovich/localcron>.
 ```
 {{CLI}} add deps --schedule "0 9 * * wed" --claude "Update outdated dependencies and open a PR" --permission-mode acceptEdits
 {{CLI}} add backup --schedule "30 2 * * *" --command "rsync -a ~/notes /Volumes/backup/"
+{{CLI}} add shop-web --schedule @always --command "npm run dev" --restart-on failure --max-restarts 5
 {{CLI}} list
 {{CLI}} run deps --wait
 {{CLI}} runs deps
@@ -82,7 +83,9 @@ Options of `add`: `--dir DIR`, `--model M`, `--permission-mode MODE`
 `--no-catch-up`, `--disabled`, `--note TEXT`, `--icon FILE` (an SVG file up
 to 64 KB, shown for the job in the menu bar app; scripts and links in it are
 removed; `--icon ""` removes it), `--icon-colors` (draw the icon in its own
-colors, not in the text color).
+colors, not in the text color). For a monitor (`@always`):
+`--restart-on always|failure|success`, `--max-restarts N`,
+`--restart-delay 5s`, `--stop-code N` (repeat it).
 
 ## Schedules
 
@@ -98,9 +101,41 @@ Five fields in local time: `minute hour day-of-month month day-of-week`.
 | `@daily`, `@weekly`, `@hourly` | Short forms |
 | `@at 2026-11-05 09:00` | Once |
 | `@in 20m`, `@in 1h30m`, `@in 45s` | Once, that long from now (saved as `@at`) |
+| `@always` | A monitor: runs all the time, and starts again when its run ends |
 
 When both day-of-month and day-of-week are set, a day matches if either one
 matches, as in classic cron. Check a schedule with `{{CLI}} next "0 9 * * wed"`.
+
+## Monitors
+
+A monitor keeps a program running: a dev server, a worker, a watcher. Give
+it the schedule `@always` (the **Always on** button in the editor).
+
+1. {{APP}} starts it when you save it, turn it on, or when {{APP}} starts.
+2. When its run ends, {{APP}} decides by its restart settings:
+
+| Setting | Default | What it does |
+|---|---|---|
+| Restart after (`--restart-on`) | every end | `failure`: only after an exit code other than 0, a signal, or a reported error. `success`: only after exit code 0 |
+| At most (`--max-restarts`) | no limit | The most restarts in a row. Then the monitor stops and you get a message |
+| Wait (`--restart-delay`) | 5 s | The wait before a restart. It doubles with each restart in a row, up to 5 min |
+| Stop codes (`--stop-code`) | none | Exit codes that never start it again |
+
+A run that stays up 1 minute resets the count of restarts in a row.
+
+Example: `--restart-on failure --max-restarts 3 --restart-delay 2s`.
+
+1. The program crashes at 10:00:00. It starts again at 10:00:02.
+2. It crashes again at once. It starts again 4 s later, then 8 s later.
+3. It crashes a fourth time. That is more than 3 restarts in a row, so the
+   monitor stops, and the Chat page shows a message.
+
+A monitor's run has no time limit and does not take one of the
+`max_concurrent` places. Stop stops it until Run Now (or Start) starts it
+again; Turn Off stops its run too. A change to what it runs starts the new
+command at once; a change of only the note or the restart settings keeps
+the run going. A pause keeps a monitor's run going, but no restart starts
+until resume.
 
 ## Secrets
 
@@ -145,13 +180,14 @@ new value when this one expires or leaks.
   others wait in a queue.
 - A job never runs twice at once: a run that comes while one is queued or
   running is skipped.
-- A run stops after its timeout, 1 hour by default (`--timeout`).
+- A run stops after its timeout, 1 hour by default (`--timeout`). A
+  monitor's run has no timeout.
 - A run ends when its first process ends. Every process it started that
   still runs then is stopped: SIGTERM, then SIGKILL after 10 s. This also
   finds a process that left the run's process group (`setsid`, a detached
   Node child), when its parent was still alive at one of the looks every
-  2 s. The run log names what was stopped. To keep a server running after
-  a job, start it with launchd or `brew services`, not from the job.
+  2 s. The run log names what was stopped. To keep a server running, make
+  it a monitor (`@always`), not a child of another job.
 - Every 2 s {{APP}} reads what the run's processes use: CPU, memory
   (as Activity Monitor's Memory column), disk read and written, and how
   many processes there are. One look costs about 15 µs. The run log ends

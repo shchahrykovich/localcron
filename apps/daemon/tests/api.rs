@@ -1142,3 +1142,183 @@ fn messages_are_listed_newest_first_read_removed_and_kept_after_a_restart() {
     assert_eq!(d.ok("remove_messages", json!({}))["changed"], 1);
     assert!(d.ok("list_messages", json!({}))["messages"].as_array().unwrap().is_empty());
 }
+
+// MARK: Monitors (@always)
+
+impl Daemon {
+    fn monitor_job(&self, id: &str, command: &str, restart: Value) -> Value {
+        json!({"id": id, "schedule": "@always", "kind": "shell", "command": command, "dir": self.dir(), "restart": restart})
+    }
+
+    /// The job's runs, oldest first.
+    fn runs_of(&self, job_id: &str) -> Vec<Value> {
+        let runs = self.ok("list_runs", json!({"job_id": job_id, "limit": 100}));
+        runs["runs"].as_array().unwrap().iter().rev().cloned().collect()
+    }
+
+    fn monitor(&self, job_id: &str) -> Value {
+        self.ok("get_job", json!({"id": job_id}))["job"]["monitor"].clone()
+    }
+
+    fn wait_monitor(&self, job_id: &str, state: &str) -> Value {
+        let mut last = Value::Null;
+        wait_for(
+            || {
+                last = self.monitor(job_id);
+                last["state"] == state
+            },
+            &format!("monitor {job_id} to be {state}"),
+        );
+        last
+    }
+
+    /// The id of the job's newest run, once it is running.
+    fn wait_new_run(&self, job_id: &str, after: usize) -> String {
+        let mut id = String::new();
+        wait_for(
+            || {
+                let runs = self.runs_of(job_id);
+                match runs.get(after) {
+                    Some(r) if r["status"] == "running" => {
+                        id = r["id"].as_str().unwrap().to_string();
+                        true
+                    }
+                    _ => false,
+                }
+            },
+            &format!("run {} of {job_id}", after + 1),
+        );
+        id
+    }
+}
+
+#[test]
+fn a_monitor_restarts_until_its_max_then_stops_and_tells_the_user() {
+    let d = Daemon::start();
+    let added = d.ok("set_job", json!({"job": d.monitor_job("flaky", "echo up; exit 1", json!({"max": 2, "delay_secs": 1}))}));
+    assert_eq!(added["job"]["schedule_text"], "Always on, restarted when it ends, at most 2 times in a row");
+    let stopped = d.wait_monitor("flaky", "stopped");
+    assert!(stopped["message"].as_str().unwrap().contains("2 times in a row"), "{stopped}");
+    assert_eq!(stopped["restarts"], 2);
+    let runs = d.runs_of("flaky");
+    let triggers: Vec<&str> = runs.iter().map(|r| r["trigger"].as_str().unwrap()).collect();
+    assert_eq!(triggers, ["schedule", "restart", "restart"], "the first start, then 2 restarts");
+    assert!(runs.iter().all(|r| r["status"] == "failed" && r["exit_code"] == 1));
+    let log = d.ok("get_run_log", json!({"run_id": runs[0]["id"]}))["text"].as_str().unwrap().to_string();
+    assert!(log.contains("# the monitor starts again in 1 s (restart 1 in a row)"), "{log}");
+
+    let messages = d.ok("list_messages", json!({}))["messages"].as_array().unwrap().clone();
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    assert_eq!(messages[0]["job_id"], "flaky");
+    assert_eq!(messages[0]["run_id"], runs[2]["id"]);
+    assert!(messages[0]["text"].as_str().unwrap().contains("exit code 1"));
+
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(d.runs_of("flaky").len(), 3, "a stopped monitor does not start by itself");
+    assert!(d.ok("get_job", json!({"id": "flaky"}))["job"].get("next_run").is_none());
+
+    // Run Now starts it again, with a fresh count.
+    let again = d.ok("run_job", json!({"id": "flaky"}))["run"].clone();
+    assert_eq!(again["trigger"], "manual");
+    wait_for(|| d.runs_of("flaky").len() == 6, "3 more runs");
+    assert_eq!(d.wait_monitor("flaky", "stopped")["restarts"], 2);
+}
+
+#[test]
+fn a_monitor_on_failure_stops_after_a_success_and_a_stop_code_never_restarts() {
+    let d = Daemon::start();
+    d.ok("set_job", json!({"job": d.monitor_job("ok", "exit 0", json!({"on": "failure", "delay_secs": 1}))}));
+    d.ok("set_job", json!({"job": d.monitor_job("coded", "exit 3", json!({"stop_codes": [3], "delay_secs": 1}))}));
+    let ok = d.wait_monitor("ok", "stopped");
+    assert!(ok["message"].as_str().unwrap().contains("restarts on failure only"), "{ok}");
+    let coded = d.wait_monitor("coded", "stopped");
+    assert!(coded["message"].as_str().unwrap().contains("exit code 3"), "{coded}");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(d.runs_of("ok").len(), 1);
+    assert_eq!(d.runs_of("coded").len(), 1);
+    assert!(d.ok("list_messages", json!({}))["messages"].as_array().unwrap().is_empty(), "a normal stop sends no message");
+}
+
+#[test]
+fn a_monitor_takes_no_slot_and_stops_when_turned_off_or_canceled() {
+    let d = Daemon::start();
+    d.ok("set_config", json!({"max_concurrent": 1}));
+    d.ok("set_job", json!({"job": d.monitor_job("server", "sleep 30", json!({"delay_secs": 1}))}));
+    let first = d.wait_new_run("server", 0);
+    assert_eq!(d.monitor("server")["state"], "running");
+
+    // The monitor runs; a job still gets the one slot.
+    d.ok("set_job", json!({"job": d.shell_job("quick", "echo quick")}));
+    let quick = d.ok("run_job", json!({"id": "quick"}))["run"]["id"].as_str().unwrap().to_string();
+    d.wait_status(&quick, "succeeded");
+
+    // Off stops its run, and it does not start again.
+    d.ok("set_job_enabled", json!({"id": "server", "enabled": false}));
+    assert_eq!(d.wait_status(&first, "canceled")["message"], "the job was turned off");
+    assert_eq!(d.wait_monitor("server", "off")["state"], "off");
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(d.runs_of("server").len(), 1);
+
+    // On starts it; a cancel stops it until Run Now.
+    d.ok("set_job_enabled", json!({"id": "server", "enabled": true}));
+    let second = d.wait_new_run("server", 1);
+    d.ok("cancel_run", json!({"run_id": second}));
+    d.wait_status(&second, "canceled");
+    assert!(d.wait_monitor("server", "stopped")["message"].as_str().unwrap().contains("stopped"));
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(d.runs_of("server").len(), 2);
+    assert_eq!(d.call("run_job", json!({"id": "server", "early": true})).unwrap_err()["code"], "invalid");
+    d.ok("run_job", json!({"id": "server"}));
+    d.wait_new_run("server", 2);
+}
+
+#[test]
+fn a_changed_monitor_starts_again_with_its_new_command() {
+    let d = Daemon::start();
+    d.ok("set_job", json!({"job": d.monitor_job("web", "echo one; sleep 30", json!({}))}));
+    let first = d.wait_new_run("web", 0);
+
+    // A new note only: the run goes on.
+    let mut job = d.monitor_job("web", "echo one; sleep 30", json!({}));
+    job["note"] = json!("the shop's web server");
+    d.ok("set_job", json!({"job": job, "replace": true}));
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(d.run(&first)["status"], "running");
+
+    // A new command: the old run stops, the new one starts at once.
+    d.ok("set_job", json!({"job": d.monitor_job("web", "echo two; sleep 30", json!({})), "replace": true}));
+    assert_eq!(d.wait_status(&first, "canceled")["message"], "the job changed");
+    let second = d.wait_new_run("web", 1);
+    wait_for(|| d.ok("get_run_log", json!({"run_id": second}))["text"].as_str().unwrap().contains("two"), "the new command");
+
+    // No monitor any more: its run stops, as it has no time limit.
+    d.ok("set_job", json!({"job": d.shell_job("web", "echo three"), "replace": true}));
+    d.wait_status(&second, "canceled");
+    assert!(d.ok("get_job", json!({"id": "web"}))["job"].get("monitor").is_none());
+}
+
+#[test]
+fn a_monitor_starts_with_the_daemon_and_restart_needs_always() {
+    let d = Daemon::start();
+    let bad = d.call("set_job", json!({"job": {"id": "x", "schedule": "@daily", "kind": "shell", "command": "true", "dir": d.dir(), "restart": {}}}));
+    assert!(bad.unwrap_err()["message"].as_str().unwrap().contains("@always"));
+    d.ok("set_job", json!({"job": d.monitor_job("server", "sleep 30", json!({}))}));
+    d.wait_new_run("server", 0);
+    let home = d.stop();
+    let d = Daemon::start_in(home);
+    assert_eq!(d.runs_of("server")[0]["status"], "canceled");
+    d.wait_new_run("server", 1);
+    assert_eq!(d.runs_of("server")[1]["trigger"], "schedule");
+}
+
+#[test]
+fn a_monitor_waits_while_paused_and_starts_on_resume() {
+    let d = Daemon::start();
+    d.ok("set_config", json!({"paused": true}));
+    d.ok("set_job", json!({"job": d.monitor_job("server", "sleep 30", json!({}))}));
+    std::thread::sleep(Duration::from_millis(1000));
+    assert!(d.runs_of("server").is_empty());
+    assert_eq!(d.monitor("server")["state"], "waiting");
+    d.ok("set_config", json!({"paused": false}));
+    d.wait_new_run("server", 0);
+}

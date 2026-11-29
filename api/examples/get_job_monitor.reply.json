@@ -1,0 +1,48 @@
+{
+  "id": 1,
+  "result": {
+    "job": {
+      "catch_up": true,
+      "command": "exit 1",
+      "dir": "/Users/me/shop",
+      "enabled": true,
+      "id": "worker",
+      "kind": "shell",
+      "last_run": {
+        "ended_at": "2026-11-29T13:50:17Z",
+        "exit_code": 1,
+        "id": "worker.3",
+        "job_id": "worker",
+        "log": "/Users/me/Library/Logs/LocalCron/runs/worker/worker.3.log",
+        "log_bytes": 341,
+        "pid": 47248,
+        "queued_at": "2026-11-29T13:50:17Z",
+        "resources": {
+          "cpu_secs": 0.01,
+          "peak_cpu": 0.0,
+          "peak_mem": 0,
+          "peak_procs": 0,
+          "read_bytes": 0,
+          "samples": 0,
+          "written_bytes": 0
+        },
+        "started_at": "2026-11-29T13:50:17Z",
+        "status": "failed",
+        "trigger": "restart"
+      },
+      "monitor": {
+        "message": "it was restarted 1 time in a row and ended again; restart.max is 1",
+        "restarts": 1,
+        "state": "stopped"
+      },
+      "restart": {
+        "delay_secs": 1,
+        "max": 1
+      },
+      "schedule": "@always",
+      "schedule_text": "Always on, restarted when it ends, at most 1 time in a row",
+      "timeout_secs": 3600,
+      "updated_at": "2026-11-29T13:50:14Z"
+    }
+  }
+}

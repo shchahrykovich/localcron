@@ -12,11 +12,12 @@ use serde_json::Value;
 
 use crate::job::{Job, SecretScope};
 use crate::message::Message;
+use crate::monitor::MonitorView;
 use crate::metrics::Sample;
 use crate::run::{ReportedStatus, Run};
 
 /// Major.minor. A client stops when the major number differs.
-pub const API_VERSION: &str = "1.7";
+pub const API_VERSION: &str = "1.8";
 
 pub fn api_major(version: &str) -> Option<u32> {
     version.split('.').next()?.parse().ok()
@@ -177,6 +178,10 @@ pub struct JobView {
     /// what the user allowed the last time, so the app can show the change.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_before: Option<PastApproval>,
+    /// For a monitor (`@always`): running, waiting to start again (at
+    /// `next_run`), stopped and why, or off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub monitor: Option<MonitorView>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

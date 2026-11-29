@@ -73,6 +73,12 @@ LocalCron.app (Swift) ───────────────────�
   `MAX_RUNS` runs are kept. A job's `icon` is an SVG that `icon::clean_svg`
   (core) cleans of scripts and links in `set_job`; a replace without an icon
   keeps the old one, `""` removes it.
+  Monitors (`@always`, `libs/core/src/monitor.rs`): `Restart::decide`
+  says, when a monitor's run ends, whether and when it starts again
+  (`after_monitor_run` in engine.rs); the slot keeps the restarts in a row
+  and why it stopped, in memory only, so monitors start with the daemon.
+  A monitor's run has no deadline and takes no `max_concurrent` place.
+  A save that changes its `secret_scope`, or Turn Off, cancels its run.
   Tokens: a claude run gets `--session-id <uuid>` (not when its `args`
   choose a session); when a claude or codex run ends, `usage.rs` finds its
   session file (`~/.claude/projects/*/<uuid>.jsonl` with subagents, or the

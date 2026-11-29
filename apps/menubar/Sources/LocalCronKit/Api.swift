@@ -7,7 +7,7 @@
 
 import Foundation
 
-public let apiVersion = "1.7"
+public let apiVersion = "1.8"
 
 public func apiMajor(_ version: String) -> Int? {
     version.split(separator: ".").first.flatMap { Int($0) }
@@ -114,13 +114,78 @@ public enum JobKind: String, Codable, CaseIterable, Sendable, Identifiable {
     }
 }
 
+/// Which ends start a monitor (`@always`) again (libs/core/src/monitor.rs).
+public enum RestartOn: String, Codable, CaseIterable, Sendable, Identifiable {
+    /// Every end: a failure and a success.
+    case always
+    /// An exit code other than 0, a signal, or a reported error.
+    case failure
+    /// Exit code 0 only.
+    case success
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .always: "Every end"
+        case .failure: "Failure only"
+        case .success: "Success only"
+        }
+    }
+}
+
+/// When a monitor starts again after its run ended. Defaults are left out
+/// of the JSON, as on the Rust side.
+public struct Restart: Codable, Equatable, Sendable {
+    public static let defaultDelay: UInt64 = 5
+
+    public var on: RestartOn
+    /// The most restarts in a row; nil: no limit.
+    public var max: UInt32?
+    /// The wait before the first restart in a row; it doubles with each one
+    /// more, up to 5 minutes.
+    public var delaySecs: UInt64
+    /// Exit codes that never start it again.
+    public var stopCodes: [Int32]
+
+    public init(on: RestartOn = .always, max: UInt32? = nil, delaySecs: UInt64 = Restart.defaultDelay, stopCodes: [Int32] = []) {
+        self.on = on
+        self.max = max
+        self.delaySecs = delaySecs
+        self.stopCodes = stopCodes
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case on, max
+        case delaySecs = "delay_secs"
+        case stopCodes = "stop_codes"
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        on = try c.decodeIfPresent(RestartOn.self, forKey: .on) ?? .always
+        max = try c.decodeIfPresent(UInt32.self, forKey: .max)
+        delaySecs = try c.decodeIfPresent(UInt64.self, forKey: .delaySecs) ?? Self.defaultDelay
+        stopCodes = try c.decodeIfPresent([Int32].self, forKey: .stopCodes) ?? []
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if on != .always { try c.encode(on, forKey: .on) }
+        try c.encodeIfPresent(max, forKey: .max)
+        if delaySecs != Self.defaultDelay { try c.encode(delaySecs, forKey: .delaySecs) }
+        if !stopCodes.isEmpty { try c.encode(stopCodes, forKey: .stopCodes) }
+    }
+}
+
 public struct Job: Codable, Equatable, Sendable, Identifiable {
     public static let defaultTimeout: UInt64 = 3600
+    public static let always = "@always"
 
     /// a-z, 0-9 and '-': `weekly-deps-check`.
     public var id: String
-    /// A cron expression or `@at YYYY-MM-DD HH:MM[:SS]`, in local time. The
-    /// daemon saves `@in 20m` as `@at`.
+    /// A cron expression, `@at YYYY-MM-DD HH:MM[:SS]` in local time, or
+    /// `@always` for a monitor. The daemon saves `@in 20m` as `@at`.
     public var schedule: String
     public var kind: JobKind
     public var command: String?
@@ -136,6 +201,8 @@ public struct Job: Codable, Equatable, Sendable, Identifiable {
     public var timeoutSecs: UInt64
     public var enabled: Bool
     public var catchUp: Bool
+    /// `@always` only: when its run starts again. Nil: after every end.
+    public var restart: Restart?
     public var note: String
     /// An SVG drawing, cleaned by the daemon. Nil: the default icon of the
     /// kind. When saving, nil keeps the old icon and "" removes it.
@@ -148,8 +215,8 @@ public struct Job: Codable, Equatable, Sendable, Identifiable {
     public init(id: String, schedule: String, kind: JobKind, command: String? = nil, prompt: String? = nil,
                 model: String? = nil, permissionMode: String? = nil, args: [String] = [], dir: String,
                 env: [String: String] = [:], secretEnv: [String: String] = [:], timeoutSecs: UInt64 = Job.defaultTimeout,
-                enabled: Bool = true, catchUp: Bool = true, note: String = "", icon: String? = nil, iconColors: Bool = false,
-                updatedAt: String? = nil) {
+                enabled: Bool = true, catchUp: Bool = true, restart: Restart? = nil, note: String = "", icon: String? = nil,
+                iconColors: Bool = false, updatedAt: String? = nil) {
         self.id = id
         self.schedule = schedule
         self.kind = kind
@@ -164,6 +231,7 @@ public struct Job: Codable, Equatable, Sendable, Identifiable {
         self.timeoutSecs = timeoutSecs
         self.enabled = enabled
         self.catchUp = catchUp
+        self.restart = restart
         self.note = note
         self.icon = icon
         self.iconColors = iconColors
@@ -171,7 +239,7 @@ public struct Job: Codable, Equatable, Sendable, Identifiable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, schedule, kind, command, prompt, model, args, dir, env, enabled, note, icon
+        case id, schedule, kind, command, prompt, model, args, dir, env, enabled, note, icon, restart
         case iconColors = "icon_colors"
         case permissionMode = "permission_mode"
         case secretEnv = "secret_env"
@@ -196,6 +264,7 @@ public struct Job: Codable, Equatable, Sendable, Identifiable {
         timeoutSecs = try c.decodeIfPresent(UInt64.self, forKey: .timeoutSecs) ?? Self.defaultTimeout
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
         catchUp = try c.decodeIfPresent(Bool.self, forKey: .catchUp) ?? true
+        restart = try c.decodeIfPresent(Restart.self, forKey: .restart)
         note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
         icon = try c.decodeIfPresent(String.self, forKey: .icon)
         iconColors = try c.decodeIfPresent(Bool.self, forKey: .iconColors) ?? false
@@ -219,10 +288,57 @@ public struct Job: Codable, Equatable, Sendable, Identifiable {
         try c.encode(timeoutSecs, forKey: .timeoutSecs)
         try c.encode(enabled, forKey: .enabled)
         try c.encode(catchUp, forKey: .catchUp)
+        try c.encodeIfPresent(restart, forKey: .restart)
         if !note.isEmpty { try c.encode(note, forKey: .note) }
         try c.encodeIfPresent(icon, forKey: .icon)
         if iconColors { try c.encode(iconColors, forKey: .iconColors) }
         try c.encodeIfPresent(updatedAt, forKey: .updatedAt)
+    }
+
+    /// A monitor: the schedule `@always`.
+    public var isMonitor: Bool { schedule.trimmingCharacters(in: .whitespaces).lowercased() == Self.always }
+}
+
+/// What a monitor is doing now.
+public enum MonitorState: String, Codable, Sendable {
+    /// Its run runs.
+    case running
+    /// Its run ended; it starts again at the job's `nextRun`.
+    case waiting
+    /// It does not start again by itself; `message` says why.
+    case stopped
+    /// The job is off.
+    case off
+}
+
+public struct MonitorView: Codable, Equatable, Sendable {
+    public var state: MonitorState
+    /// Restarts in a row since the last run that stayed up a minute.
+    public var restarts: UInt32
+    public var message: String
+
+    public init(state: MonitorState, restarts: UInt32 = 0, message: String = "") {
+        self.state = state
+        self.restarts = restarts
+        self.message = message
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case state, restarts, message
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = try c.decode(MonitorState.self, forKey: .state)
+        restarts = try c.decodeIfPresent(UInt32.self, forKey: .restarts) ?? 0
+        message = try c.decodeIfPresent(String.self, forKey: .message) ?? ""
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(state, forKey: .state)
+        try c.encode(restarts, forKey: .restarts)
+        if !message.isEmpty { try c.encode(message, forKey: .message) }
     }
 }
 
@@ -324,6 +440,8 @@ public struct JobView: Codable, Equatable, Sendable, Identifiable {
     /// For a job that waits for a new OK because what it runs changed: what
     /// the user allowed the last time.
     public var allowedBefore: PastApproval?
+    /// For a monitor (`@always`): running, waiting, stopped and why, or off.
+    public var monitor: MonitorView?
 
     public var id: String { job.id }
 
@@ -334,6 +452,7 @@ public struct JobView: Codable, Equatable, Sendable, Identifiable {
         case activeRun = "active_run"
         case secretsAllowed = "secrets_allowed"
         case allowedBefore = "allowed_before"
+        case monitor
     }
 
     public init(from decoder: Decoder) throws {
@@ -345,6 +464,7 @@ public struct JobView: Codable, Equatable, Sendable, Identifiable {
         activeRun = try c.decodeIfPresent(Run.self, forKey: .activeRun)
         secretsAllowed = try c.decodeIfPresent(Bool.self, forKey: .secretsAllowed)
         allowedBefore = try c.decodeIfPresent(PastApproval.self, forKey: .allowedBefore)
+        monitor = try c.decodeIfPresent(MonitorView.self, forKey: .monitor)
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -356,6 +476,7 @@ public struct JobView: Codable, Equatable, Sendable, Identifiable {
         try c.encodeIfPresent(activeRun, forKey: .activeRun)
         try c.encodeIfPresent(secretsAllowed, forKey: .secretsAllowed)
         try c.encodeIfPresent(allowedBefore, forKey: .allowedBefore)
+        try c.encodeIfPresent(monitor, forKey: .monitor)
     }
 }
 
@@ -367,6 +488,8 @@ public enum Trigger: String, Codable, Sendable {
     case manual
     /// The next scheduled time, run now; `dueAt` is that time.
     case early
+    /// A monitor started again after its run ended.
+    case restart
 
     public var title: String {
         switch self {
@@ -374,6 +497,7 @@ public enum Trigger: String, Codable, Sendable {
         case .catchUp: "Catch-up"
         case .manual: "Manual"
         case .early: "Early"
+        case .restart: "Restart"
         }
     }
 }

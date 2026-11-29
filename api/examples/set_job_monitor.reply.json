@@ -1,0 +1,31 @@
+{
+  "id": 1,
+  "result": {
+    "created": true,
+    "job": {
+      "catch_up": true,
+      "command": "npm run dev",
+      "dir": "/Users/me/shop",
+      "enabled": true,
+      "id": "shop-web",
+      "kind": "shell",
+      "monitor": {
+        "restarts": 0,
+        "state": "waiting"
+      },
+      "next_run": "2026-11-29T13:50:14Z",
+      "restart": {
+        "delay_secs": 10,
+        "max": 5,
+        "on": "failure",
+        "stop_codes": [
+          2
+        ]
+      },
+      "schedule": "@always",
+      "schedule_text": "Always on, restarted when it fails, at most 5 times in a row",
+      "timeout_secs": 3600,
+      "updated_at": "2026-11-29T13:50:14Z"
+    }
+  }
+}

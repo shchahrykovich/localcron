@@ -1,6 +1,6 @@
 //! When a job runs.
 //!
-//! Three forms:
+//! Four forms:
 //! - A cron expression with five fields, `minute hour day-of-month month
 //!   day-of-week`, in the Mac's local time: `0 9 * * wed` is every Wednesday
 //!   at 09:00. Names (`jan`, `wed`), lists (`1,15`), ranges (`mon-fri`) and
@@ -9,6 +9,8 @@
 //! - `@at 2026-11-05 09:00`: once, at that local time.
 //! - `@in 20m`: once, that long from now. `resolve` turns it into `@at`
 //!   when the job is saved, so the time does not move on each restart.
+//! - `@always`: a monitor, with no times. The daemon keeps it running
+//!   (`monitor`).
 //!
 //! Day-of-month and day-of-week follow classic cron: when both are restricted
 //! (neither starts with `*`), a day matches if either one matches.
@@ -24,6 +26,9 @@ pub enum Schedule {
     Cron(Cron),
     /// Once, at this local time.
     At(NaiveDateTime),
+    /// `@always`: a monitor. It has no times; the daemon starts it and
+    /// starts it again when its run ends (`monitor::Restart`).
+    Always,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +57,9 @@ impl Schedule {
         if let Some(rest) = text.strip_prefix("@at") {
             return parse_at(rest.trim()).map(Schedule::At);
         }
+        if text.eq_ignore_ascii_case("@always") {
+            return Ok(Schedule::Always);
+        }
         if in_rest(text).is_some() {
             return Err(ScheduleError(format!("{text:?} is a time from now: @in becomes @at when the job is saved")));
         }
@@ -63,7 +71,7 @@ impl Schedule {
             "@hourly" => "0 * * * *".to_string(),
             other if other.starts_with('@') => {
                 return Err(ScheduleError(format!(
-                    "unknown schedule {text:?}: use five cron fields, @hourly, @daily, @weekly, @monthly, @yearly, @at YYYY-MM-DD HH:MM or @in 20m"
+                    "unknown schedule {text:?}: use five cron fields, @hourly, @daily, @weekly, @monthly, @yearly, @at YYYY-MM-DD HH:MM, @in 20m or @always"
                 )));
             }
             _ => text.to_string(),
@@ -77,11 +85,16 @@ impl Schedule {
         match self {
             Schedule::Cron(cron) => cron.next_after(after),
             Schedule::At(at) => earliest(&after.timezone(), at).filter(|t| t > after),
+            Schedule::Always => None,
         }
     }
 
     pub fn is_once(&self) -> bool {
         matches!(self, Schedule::At(_))
+    }
+
+    pub fn is_always(&self) -> bool {
+        matches!(self, Schedule::Always)
     }
 
     /// Plain English for the menu bar app and for agents to confirm what they
@@ -93,6 +106,7 @@ impl Schedule {
                 format!("Once, on {} at {time}", at.format("%a %-d %b %Y"))
             }
             Schedule::Cron(cron) => cron.describe(),
+            Schedule::Always => "Always on".to_string(),
         }
     }
 }
@@ -361,6 +375,17 @@ mod tests {
 
     fn next(expr: &str, from: &str) -> String {
         Schedule::parse(expr).unwrap().next_after(&at(from)).unwrap().format("%Y-%m-%d %H:%M %a").to_string()
+    }
+
+    #[test]
+    fn always_has_no_times() {
+        for text in ["@always", " @ALWAYS "] {
+            let s = Schedule::parse(text).unwrap();
+            assert!(s.is_always() && !s.is_once());
+            assert_eq!(s.next_after(&at("2026-10-28 08:59")), None);
+            assert_eq!(s.describe(), "Always on");
+        }
+        assert_eq!(resolve("@always", &at("2026-10-28 08:59")).unwrap(), "@always");
     }
 
     #[test]

@@ -21,6 +21,7 @@ use localcron_core::api::{
 };
 use localcron_core::instance::Instance;
 use localcron_core::job::{DEFAULT_TIMEOUT_SECS, Job, JobKind};
+use localcron_core::monitor::{DEFAULT_DELAY_SECS, MonitorState, MonitorView, Restart, RestartOn};
 use localcron_core::paths::Paths;
 use localcron_core::run::{ReportedStatus, Run, RunStatus, Trigger};
 use serde_json::Value;
@@ -194,7 +195,8 @@ enum SecretCommand {
 struct AddArgs {
     /// a-z, 0-9 and '-': weekly-deps-check.
     id: String,
-    /// Cron in local time ("0 9 * * wed"), @daily, @weekly, once "@at 2026-11-05 09:00", or once from now "@in 20m".
+    /// Cron in local time ("0 9 * * wed"), @daily, @weekly, once "@at 2026-11-05 09:00", once from now "@in 20m",
+    /// or @always: a monitor that runs all the time and starts again when its run ends.
     #[arg(long, short)]
     schedule: String,
     /// A shell command.
@@ -224,9 +226,21 @@ struct AddArgs {
     /// Repeat it. Set the value with `localcron secret set SECRET`.
     #[arg(long = "secret-env")]
     secret_env: Vec<String>,
-    /// 90s, 30m, 2h. Default 1h.
+    /// 90s, 30m, 2h. Default 1h. A monitor (@always) has no time limit.
     #[arg(long)]
     timeout: Option<String>,
+    /// Monitor (@always): which ends start it again: always (default), failure or success.
+    #[arg(long)]
+    restart_on: Option<String>,
+    /// Monitor: the most restarts in a row, then it stops and tells you. Default: no limit.
+    #[arg(long)]
+    max_restarts: Option<u32>,
+    /// Monitor: the wait before a restart: 5s, 1m. Default 5s; it doubles with each restart in a row, up to 5 min.
+    #[arg(long)]
+    restart_delay: Option<String>,
+    /// Monitor: an exit code that never starts it again. Repeat it.
+    #[arg(long = "stop-code", allow_hyphen_values = true)]
+    stop_codes: Vec<i32>,
     /// Do not run a time missed while the Mac slept.
     #[arg(long)]
     no_catch_up: bool,
@@ -673,6 +687,19 @@ impl AddArgs {
             Some(t) => parse_duration(&t)?,
             None => DEFAULT_TIMEOUT_SECS,
         };
+        let restart = if self.restart_on.is_some() || self.max_restarts.is_some() || self.restart_delay.is_some() || !self.stop_codes.is_empty() {
+            Some(Restart {
+                on: self.restart_on.as_deref().map(RestartOn::parse).transpose().map_err(anyhow::Error::msg)?.unwrap_or_default(),
+                max: self.max_restarts,
+                delay_secs: match &self.restart_delay {
+                    Some(d) => parse_duration(d)?,
+                    None => DEFAULT_DELAY_SECS,
+                },
+                stop_codes: self.stop_codes,
+            })
+        } else {
+            None
+        };
         Ok(Job {
             id: self.id,
             schedule: self.schedule,
@@ -688,6 +715,7 @@ impl AddArgs {
             timeout_secs,
             enabled: !self.disabled,
             catch_up: !self.no_catch_up,
+            restart,
             note: self.note.unwrap_or_default(),
             icon,
             icon_colors: self.icon_colors,
@@ -735,7 +763,9 @@ fn message_part(run: &Run) -> String {
 }
 
 fn print_job_line(job: &JobView) {
-    let state = if !job.job.enabled {
+    let state = if let Some(m) = &job.monitor {
+        monitor_state(m, job.next_run.as_ref())
+    } else if !job.job.enabled {
         "off".to_string()
     } else if let Some(run) = &job.active_run {
         status_word(run.status).to_string()
@@ -744,6 +774,20 @@ fn print_job_line(job: &JobView) {
     };
     let last = job.last_run.as_ref().map_or(String::new(), |r| format!(", last {}", status_word(r.status)));
     println!("{:<24} {:<7} {} ({state}{last})", job.job.id, job.job.kind_name(), job.schedule_text);
+}
+
+/// "running", "starts again Sun 29 Nov 12:00", "stopped: it failed …".
+fn monitor_state(m: &MonitorView, next: Option<&DateTime<FixedOffset>>) -> String {
+    match m.state {
+        MonitorState::Running => "running".into(),
+        MonitorState::Off => "off".into(),
+        MonitorState::Waiting => next.map_or("starts again soon".into(), |t| format!("starts again {}", when_secs(t))),
+        MonitorState::Stopped => format!("stopped: {}", m.message),
+    }
+}
+
+fn when_secs(t: &DateTime<FixedOffset>) -> String {
+    t.with_timezone(&Local).format("%a %-d %b %H:%M:%S").to_string()
 }
 
 fn print_job(job: &JobView) {
@@ -756,7 +800,19 @@ fn print_job(job: &JobView) {
     }
     println!("runs:      {}", j.command_line("$SHELL"));
     println!("in:        {}", j.dir);
-    println!("timeout:   {} s, catch up: {}", j.timeout_secs, j.catch_up);
+    match &job.monitor {
+        Some(m) => {
+            let r = j.restart_policy();
+            let codes = if r.stop_codes.is_empty() {
+                String::new()
+            } else {
+                format!(", never after exit code {}", r.stop_codes.iter().map(|c| c.to_string()).collect::<Vec<_>>().join(", "))
+            };
+            println!("restart:   on {}, max {}, wait {} s{codes}", r.on.word(), r.max.map_or("no limit".into(), |m| m.to_string()), r.delay_secs);
+            println!("monitor:   {} ({} restarts in a row)", monitor_state(m, job.next_run.as_ref()), m.restarts);
+        }
+        None => println!("timeout:   {} s, catch up: {}", j.timeout_secs, j.catch_up),
+    }
     for (k, v) in &j.env {
         println!("env:       {k}={v}");
     }

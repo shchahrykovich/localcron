@@ -11,6 +11,7 @@ use localcron_core::api::{
 };
 use localcron_core::instance::Instance;
 use localcron_core::job::{DEFAULT_TIMEOUT_SECS, Job, JobKind};
+use localcron_core::monitor::{DEFAULT_DELAY_SECS, Restart, RestartOn};
 use localcron_core::note;
 use localcron_core::run::{RUN_ID_VARS, ReportedStatus};
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -31,6 +32,7 @@ pub struct AddJobArgs {
     /// Local time. Five cron fields "minute hour day-of-month month day-of-week": "0 9 * * wed" is every Wednesday at
     /// 09:00, "30 8 * * mon-fri" weekdays at 08:30. Also @hourly, @daily, @weekly, @monthly, or once: "@at 2026-11-05 09:00",
     /// or a time from now: "@in 20m", "@in 1h30m", "@in 45s". A job that runs once is removed after its run; its run stays.
+    /// "@always" makes a monitor: it runs all the time and starts again when its run ends (see restart_on).
     pub schedule: String,
     /// "claude" (runs `claude -p <prompt>`), "codex" (runs `codex exec <prompt>`) or "shell" (runs command).
     pub kind: String,
@@ -60,9 +62,23 @@ pub struct AddJobArgs {
     /// value in a terminal with the set_command the reply gives in missing_secrets. Never ask for the value.
     #[serde(default)]
     pub secret_env: Option<BTreeMap<String, String>>,
-    /// Stop the run after this many minutes. Default 60.
+    /// Stop the run after this many minutes. Default 60. A monitor (@always) has no time limit.
     #[serde(default)]
     pub timeout_minutes: Option<u64>,
+    /// Monitor (@always) only: which ends start it again: "always" (default), "failure" (exit code not 0, a signal,
+    /// or a reported error) or "success" (exit code 0).
+    #[serde(default)]
+    pub restart_on: Option<String>,
+    /// Monitor only: the most restarts in a row; then it stops and the user gets a message. Default: no limit. A run
+    /// that stays up 60 s resets the count.
+    #[serde(default)]
+    pub max_restarts: Option<u32>,
+    /// Monitor only: seconds to wait before a restart. Default 5; it doubles with each restart in a row, up to 5 minutes.
+    #[serde(default)]
+    pub restart_delay_secs: Option<u64>,
+    /// Monitor only: exit codes that never start it again, whatever restart_on says, for example [2].
+    #[serde(default)]
+    pub stop_codes: Option<Vec<i32>>,
     /// Run once after the Mac wakes when a time was missed. Default true.
     #[serde(default)]
     pub catch_up: Option<bool>,
@@ -91,6 +107,16 @@ impl AddJobArgs {
             Some(d) => d,
             None => cwd.ok_or("give dir: this server cannot tell its folder")?.to_string_lossy().into_owned(),
         };
+        let restart = if self.restart_on.is_some() || self.max_restarts.is_some() || self.restart_delay_secs.is_some() || self.stop_codes.is_some() {
+            Some(Restart {
+                on: self.restart_on.as_deref().map(RestartOn::parse).transpose()?.unwrap_or_default(),
+                max: self.max_restarts,
+                delay_secs: self.restart_delay_secs.unwrap_or(DEFAULT_DELAY_SECS),
+                stop_codes: self.stop_codes.unwrap_or_default(),
+            })
+        } else {
+            None
+        };
         let job = Job {
             id: self.id,
             schedule: self.schedule,
@@ -106,6 +132,7 @@ impl AddJobArgs {
             timeout_secs: self.timeout_minutes.map_or(DEFAULT_TIMEOUT_SECS, |m| m * 60),
             enabled: self.enabled.unwrap_or(true),
             catch_up: self.catch_up.unwrap_or(true),
+            restart,
             note: self.note.unwrap_or_default(),
             icon: self.icon,
             icon_colors: self.icon_colors.unwrap_or(false),

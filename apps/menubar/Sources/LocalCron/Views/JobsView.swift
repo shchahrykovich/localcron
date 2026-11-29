@@ -139,6 +139,7 @@ struct JobRow: View {
                     Text(job.id).font(.system(size: 13, weight: .medium)).lineLimit(1)
                     Chip(text: job.job.kind.title)
                     if job.job.schedule.hasPrefix("@at ") { Chip(text: "Once", kind: .accent) }
+                    if job.monitor != nil { Chip(text: "Monitor", kind: .accent) }
                     if job.secretsAllowed == false { Chip(text: "Secrets not allowed", kind: .warning) }
                 }
                 detail
@@ -162,8 +163,19 @@ struct JobRow: View {
                 ? "Waits for a free slot"
                 : "Running for \(active.seconds(now: model.now).map { Formatting.duration($0) } ?? "a moment")"
                     + (active.trigger == .manual ? ", you started it" : "")
+                    + (active.trigger == .restart ? ", restarted" : "")
             Text(line).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.accent).lineLimit(1)
-        } else if let last = job.lastRun, last.failed, job.secretsAllowed != false {
+        } else if let monitor = job.monitor, monitor.state == .stopped, job.secretsAllowed != false {
+            Button {
+                if let last = job.lastRun { model.showLog(last) }
+            } label: {
+                Text("Stopped: \(monitor.message). Show log").font(.system(size: 11))
+                    .foregroundStyle(Theme.warningText).lineLimit(1).truncationMode(.tail)
+            }
+            .buttonStyle(.plain)
+            .pointingHandCursor()
+            .help(monitor.message)
+        } else if let last = job.lastRun, last.failed, job.secretsAllowed != false, job.monitor == nil {
             Button {
                 model.showLog(last)
             } label: {
@@ -211,6 +223,18 @@ struct JobRow: View {
             Text("Off").font(.system(size: 11)).foregroundStyle(.secondary)
         } else if model.paused {
             Text("Paused").font(.system(size: 11)).foregroundStyle(Theme.warningText)
+        } else if let monitor = job.monitor {
+            switch monitor.state {
+            case .waiting:
+                let at = ApiDate.parse(job.nextRun)
+                Text(at.map { "Restarts " + Formatting.clock($0) } ?? "Starting")
+                    .font(.system(size: 11).monospacedDigit()).foregroundStyle(.secondary)
+                    .help("\(monitor.restarts) restarts in a row")
+            case .stopped:
+                Text("Stopped").font(.system(size: 11)).foregroundStyle(Theme.warningText)
+            case .running, .off:
+                EmptyView()
+            }
         } else if let next = ApiDate.parse(job.nextRun) {
             VStack(alignment: .trailing, spacing: 1) {
                 Text(Formatting.clock(next)).font(.system(size: 11, weight: .medium).monospacedDigit())
@@ -242,8 +266,8 @@ struct JobMenu: View {
     let job: JobView
 
     var body: some View {
-        Button("Run Now") { Task { await model.runNow(job) } }
-        if let next = ApiDate.parse(job.nextRun) {
+        Button(job.monitor.map { $0.state == .running ? "Run Now" : "Start" } ?? "Run Now") { Task { await model.runNow(job) } }
+        if job.monitor == nil, let next = ApiDate.parse(job.nextRun) {
             Button("Run Now, Instead of \(Formatting.next(next))") { Task { await model.runNow(job, early: true) } }
         }
         Button("Edit…") { model.edit(job) }

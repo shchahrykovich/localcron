@@ -36,8 +36,9 @@ The MCP server `{{CLI}}` has these tools. The CLI `{{CLI}}` does the same
    is every 30 minutes. `@daily`, `@weekly`, `@hourly` also work. Once:
    `@at 2026-11-05 09:00`, or a time from now: `@in 20m`, `@in 1h30m`,
    `@in 45s` (saved as `@at`). A job that runs once is removed after its
-   run; the run and its log stay (`list_runs`, `get_run_log`). Call
-   `preview_schedule` when you are not sure.
+   run; the run and its log stay (`list_runs`, `get_run_log`). `@always`
+   keeps a program running: see Monitors below. Call `preview_schedule`
+   when you are not sure.
 3. Choose the `kind`:
    - `claude`: `prompt` is the task. It runs `claude -p <prompt>` in `dir`.
      The run has no person to approve tools, so a tool that needs approval is
@@ -135,19 +136,41 @@ nobody there.
 - `{{CLI}} secret describe NAME "<text>"` changes only the description;
   `{{CLI}} secret remove NAME` removes the secret.
 
+## Monitors: keep a program running
+
+A monitor is a job with the schedule `@always`: a dev server, a worker, a
+watcher. LocalCron starts it when it is saved and when LocalCron starts,
+and starts it again when its run ends. Its run has no time limit and does
+not take one of the `max_concurrent` places.
+
+- `restart_on`: which ends start it again: `always` (default), `failure`
+  (exit code not 0, a signal, or `set_run_status` error) or `success`.
+- `max_restarts`: the most restarts in a row; then it stops and the user
+  gets a message. Default: no limit. A run that stays up 60 s resets the
+  count.
+- `restart_delay_secs`: the wait before a restart, default 5. It doubles
+  with each restart in a row, up to 5 minutes.
+- `stop_codes`: exit codes that never start it again, such as `[2]`.
+
+`get_job` has `monitor`: `running`, `waiting` (it starts again at
+`next_run`), `stopped` (with `message`: why) or `off`. `cancel_run` stops a
+monitor until `run_job` starts it again; `enable_job` false stops its run.
+A change to what it runs (command, prompt, folder, env) stops its run and
+starts the new one.
+
 ## Runs
 
 - At most `max_concurrent` runs at a time (default 2); others wait in a queue.
 - A job never runs twice at the same time: a run that comes while the
   previous one is still queued or running is skipped.
-- A run is stopped after `timeout_secs` (default 3600).
+- A run is stopped after `timeout_secs` (default 3600); a monitor's run is not.
 - Output goes to a log file per run. Read it with `get_run_log`.
 - A `claude` or `codex` run in `list_runs` has `usage`: the tokens it used
   (new input, cache write, cache read, output) and its `session_id`.
 - A run ends with its first process. Every process it started that still
   runs then is stopped (SIGTERM, SIGKILL after 10 s), also one that left
   the process group; the log names them. A job must not start a server or
-  daemon that should outlive the run: use launchd or `brew services`.
+  daemon that should outlive the run: make it a monitor (`@always`).
 - A finished run in `list_runs` has `resources`: CPU seconds, peak CPU,
   peak memory, disk read and written, peak process count. `{{CLI}} metrics
   RUN` shows them over time, a sample every 2 s.

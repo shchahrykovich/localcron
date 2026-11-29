@@ -12,6 +12,7 @@ use chrono::{DateTime, FixedOffset};
 use serde::{Deserialize, Serialize};
 
 use crate::icon;
+use crate::monitor::Restart;
 use crate::schedule::Schedule;
 use crate::secret;
 
@@ -54,8 +55,8 @@ fn is_false(b: &bool) -> bool {
 pub struct Job {
     /// a-z, 0-9 and '-': `weekly-deps-check`.
     pub id: String,
-    /// A cron expression or `@at YYYY-MM-DD HH:MM[:SS]`, in local time. The
-    /// daemon saves `@in 20m` as `@at`.
+    /// A cron expression, `@at YYYY-MM-DD HH:MM[:SS]` in local time, or
+    /// `@always` for a monitor. The daemon saves `@in 20m` as `@at`.
     pub schedule: String,
     pub kind: JobKind,
     /// `shell` only.
@@ -81,6 +82,7 @@ pub struct Job {
     /// daemon reads the value from the Keychain when the run starts.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secret_env: BTreeMap<String, String>,
+    /// Not for a monitor (`@always`): its run has no time limit.
     #[serde(default = "default_timeout")]
     pub timeout_secs: u64,
     #[serde(default = "yes")]
@@ -88,6 +90,10 @@ pub struct Job {
     /// Run once when the Mac wakes or LocalCron starts after a missed time.
     #[serde(default = "yes")]
     pub catch_up: bool,
+    /// `@always` only: when its run is started again after it ended. None:
+    /// `Restart::default()`, after every end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restart: Option<Restart>,
     /// Why the job exists.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
@@ -166,7 +172,18 @@ impl Job {
         if self.timeout_secs == 0 || self.timeout_secs > MAX_TIMEOUT_SECS {
             return Err(format!("timeout_secs must be 1 to {MAX_TIMEOUT_SECS} (7 days)"));
         }
+        if let Some(restart) = &self.restart {
+            if !schedule.is_always() {
+                return Err("restart is for a monitor: give the schedule @always".into());
+            }
+            restart.validate()?;
+        }
         Ok(schedule)
+    }
+
+    /// When a monitor starts again: its own `restart`, or the default.
+    pub fn restart_policy(&self) -> Restart {
+        self.restart.clone().unwrap_or_default()
     }
 
     pub fn kind_name(&self) -> &'static str {
@@ -366,6 +383,7 @@ mod tests {
             timeout_secs: 600,
             enabled: true,
             catch_up: true,
+            restart: None,
             note: String::new(),
             icon: None,
             icon_colors: false,
@@ -454,6 +472,25 @@ mod tests {
         })
         .contains("command only"));
         assert!(bad(|j| j.icon = Some("<html/>".into())).contains("no <svg>"));
+        assert!(bad(|j| j.restart = Some(Restart::default())).contains("@always"));
+        assert!(bad(|j| {
+            j.schedule = "@always".into();
+            j.restart = Some(Restart { delay_secs: 0, ..Restart::default() });
+        })
+        .contains("delay_secs"));
+    }
+
+    #[test]
+    fn a_monitor_takes_a_restart_policy() {
+        let job = Job { schedule: "@always".into(), ..claude_job() };
+        assert!(job.validate().unwrap().is_always());
+        assert_eq!(job.restart_policy(), Restart::default());
+        let restart = Restart { max: Some(3), ..Restart::default() };
+        let job = Job { restart: Some(restart.clone()), ..job };
+        assert!(job.validate().is_ok());
+        assert_eq!(job.restart_policy(), restart);
+        let text = serde_json::to_string(&job).unwrap();
+        assert!(text.contains(r#""restart":{"max":3}"#), "{text}");
     }
 
     #[test]
@@ -474,6 +511,7 @@ mod tests {
             timeout_secs: 5,
             enabled: false,
             catch_up: false,
+            restart: Some(Restart::default()),
             note: "n".into(),
             icon: Some("<svg/>".into()),
             icon_colors: true,

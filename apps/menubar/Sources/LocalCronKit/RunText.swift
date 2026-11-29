@@ -79,6 +79,7 @@ public enum RunText {
         case .manual: "Run by you"
         case .catchUp: "Caught up"
         case .early: "Run early"
+        case .restart: "Restarted"
         case .schedule: nil
         }
     }
@@ -90,6 +91,7 @@ public enum RunText {
         case .catchUp: "Caught up: the Mac slept or was off at its time"
         case .manual: "You, or an agent: an extra run"
         case .early: "You, or an agent: the next scheduled run, early"
+        case .restart: "The monitor: it started the job again after its run ended"
         }
     }
 

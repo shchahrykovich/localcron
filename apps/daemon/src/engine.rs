@@ -31,6 +31,7 @@ use localcron_core::instance::Instance;
 use localcron_core::job::{Job, JobKind, SecretScope};
 use localcron_core::message::{self, Message};
 use localcron_core::metrics::{self, Resources};
+use localcron_core::monitor::{MonitorState, MonitorView, Next};
 use localcron_core::paths::Paths;
 use localcron_core::run::{self as run_ids, Reported, Run, RunStatus, Trigger};
 use localcron_core::schedule::{self, Schedule};
@@ -68,6 +69,21 @@ fn now() -> DateTime<FixedOffset> {
     t.with_nanosecond(0).unwrap_or(t)
 }
 
+/// The local time in whole seconds, like `now`.
+fn local_now() -> DateTime<Local> {
+    let t = Local::now();
+    t.with_nanosecond(0).unwrap_or(t)
+}
+
+/// `secs` from now, up to the next whole second: never sooner than asked.
+fn local_after(secs: u64) -> DateTime<Local> {
+    let t = Local::now() + chrono::Duration::seconds(secs.min(i64::MAX as u64 / 1000) as i64);
+    match t.with_nanosecond(0) {
+        Some(whole) if whole < t => whole + chrono::Duration::seconds(1),
+        _ => t,
+    }
+}
+
 fn invalid(message: impl Into<String>) -> ApiError {
     ApiError::new(ErrorCode::Invalid, message)
 }
@@ -83,14 +99,33 @@ fn not_found_job(id: &str) -> ApiError {
 struct Slot {
     job: Job,
     schedule: Schedule,
+    /// For a monitor (`@always`): when it starts (again); None while its run
+    /// runs, or when it is stopped.
     next_due: Option<DateTime<Local>>,
+    /// A monitor's restarts in a row (`monitor::Restart::decide`). Kept in
+    /// memory only: a monitor starts fresh when the daemon starts.
+    restarts: u32,
+    /// Why a monitor does not start again by itself; empty when it does.
+    stopped: String,
+    /// A monitor starts again as soon as its current run ends, whatever its
+    /// policy says: the job was saved or turned on during that run.
+    restart_now: bool,
+}
+
+impl Slot {
+    fn new(job: Job, schedule: Schedule, next_due: Option<DateTime<Local>>) -> Self {
+        Slot { job, schedule, next_due, restarts: 0, stopped: String::new(), restart_now: false }
+    }
 }
 
 struct Active {
     pid: Option<u32>,
     /// The run's processes, once its first one started.
     family: Option<Arc<Mutex<Family>>>,
-    deadline: Instant,
+    /// None: no time limit (a monitor's run).
+    deadline: Option<Instant>,
+    /// A monitor's run: it does not take one of the `max_concurrent` slots.
+    monitor: bool,
     /// Set when the run is being stopped: why, and when SIGTERM was sent.
     stop: Option<(RunStatus, Option<Instant>)>,
     killed: bool,
@@ -184,7 +219,7 @@ impl Engine {
             };
             let last_due = runs_file.runs.iter().filter(|r| r.job_id == job.id).filter_map(|r| r.due_at).max();
             let next_due = first_due(&job, &schedule, last_due.max(config.resumed_at), local_now);
-            jobs.insert(job.id.clone(), Slot { job, schedule, next_due });
+            jobs.insert(job.id.clone(), Slot::new(job, schedule, next_due));
         }
         let next_seq = runs_file.next_seq.max(1);
         let engine = Arc::new(Engine {
@@ -256,7 +291,23 @@ impl Engine {
             .filter_map(|s| s.next_due.filter(|d| *d <= local_now).map(|d| (s.job.id.clone(), d)))
             .collect();
         for (id, due_at) in due {
+            let busy = st.runs.iter().any(|r| r.job_id == id && !r.status.is_finished());
             let Some(slot) = st.jobs.get_mut(&id) else { continue };
+            if slot.schedule.is_always() {
+                // While paused, the start waits; resume starts it.
+                if paused {
+                    continue;
+                }
+                slot.next_due = None;
+                // A run of its own (Run Now) is still going: start again after it.
+                if busy {
+                    slot.restart_now = true;
+                    continue;
+                }
+                let trigger = if slot.restarts > 0 { Trigger::Restart } else { Trigger::Schedule };
+                self.enqueue(st, &id, trigger, None);
+                continue;
+            }
             let late = local_now - due_at > LATE;
             slot.next_due = slot.schedule.next_after(&local_now);
             if slot.schedule.is_once() {
@@ -280,16 +331,25 @@ impl Engine {
             let _ = self.save_jobs(st);
         }
 
-        while st.running.len() < st.config.max_concurrent as usize {
-            let Some(run_id) = st.queue.pop_front() else { break };
-            self.start(st, &run_id);
+        // A monitor's run starts at once and takes no slot: a monitor runs
+        // all the time, and would hold its slot forever.
+        let mut i = 0;
+        while i < st.queue.len() {
+            let monitor = self.is_monitor_run(st, &st.queue[i]);
+            let busy = st.running.values().filter(|a| !a.monitor).count();
+            if monitor || busy < st.config.max_concurrent as usize {
+                let run_id = st.queue.remove(i).expect("i is in the queue");
+                self.start(st, &run_id);
+            } else {
+                i += 1;
+            }
         }
 
         let mut wait = MAX_SLEEP;
         let now_i = Instant::now();
         for (run_id, active) in st.running.iter_mut() {
             match active.stop {
-                None if now_i >= active.deadline => {
+                None if active.deadline.is_some_and(|d| now_i >= d) => {
                     log!("run {run_id}: timed out");
                     active.stop = Some((RunStatus::TimedOut, None));
                 }
@@ -313,15 +373,22 @@ impl Engine {
                     }
                     _ => {}
                 }
-            } else {
-                wait = wait.min(active.deadline.saturating_duration_since(now_i));
+            } else if let Some(deadline) = active.deadline {
+                wait = wait.min(deadline.saturating_duration_since(now_i));
             }
         }
-        if let Some(next) = st.jobs.values().filter(|s| s.job.enabled).filter_map(|s| s.next_due).min() {
+        // A monitor's start waits while paused: its time does not wake the scheduler.
+        let waits = |s: &&Slot| s.job.enabled && !(paused && s.schedule.is_always());
+        if let Some(next) = st.jobs.values().filter(waits).filter_map(|s| s.next_due).min() {
             let until = (next - Local::now()).to_std().unwrap_or(Duration::ZERO);
             wait = wait.min(until);
         }
         wait.max(Duration::from_millis(5))
+    }
+
+    /// The run belongs to a monitor (`@always`).
+    fn is_monitor_run(&self, st: &State, run_id: &str) -> bool {
+        st.jobs.get(run_job_id(run_id)).is_some_and(|s| s.schedule.is_always())
     }
 
     /// A new run for the job: queued, or skipped when the job already has one
@@ -370,7 +437,8 @@ impl Engine {
 
     /// Mark the run as running and give it a thread.
     fn start(self: &Arc<Self>, st: &mut State, run_id: &str) {
-        let Some(job) = st.runs.iter().find(|r| r.id == run_id).and_then(|r| st.jobs.get(&r.job_id)).map(|s| s.job.clone())
+        let Some((job, monitor)) =
+            st.runs.iter().find(|r| r.id == run_id).and_then(|r| st.jobs.get(&r.job_id)).map(|s| (s.job.clone(), s.schedule.is_always()))
         else {
             return;
         };
@@ -382,7 +450,14 @@ impl Engine {
         }
         st.running.insert(
             run_id.to_string(),
-            Active { pid: None, family: None, deadline: Instant::now() + Duration::from_secs(job.timeout_secs), stop: None, killed: false },
+            Active {
+                pid: None,
+                family: None,
+                deadline: (!monitor).then(|| Instant::now() + Duration::from_secs(job.timeout_secs)),
+                monitor,
+                stop: None,
+                killed: false,
+            },
         );
         self.save_runs(st);
         let engine = Arc::clone(self);
@@ -780,10 +855,75 @@ impl Engine {
         if done {
             self.remove_done(&mut st, &job_id);
         }
+        if let Some(line) = self.after_monitor_run(&mut st, run_id)
+            && let Some(run) = st.runs.iter_mut().find(|r| r.id == run_id)
+            && let Some(path) = &run.log
+        {
+            if let Ok(mut file) = OpenOptions::new().append(true).open(path) {
+                let _ = writeln!(file, "# {line}");
+            }
+            run.log_bytes = Some(files_size(path));
+        }
         self.prune(&mut st);
         self.save_runs(&st);
         drop(st);
         self.notify();
+    }
+
+    /// A monitor's run ended: start it again, or stop, as its `restart`
+    /// says. Returns a line for the end of the run log.
+    fn after_monitor_run(&self, st: &mut State, run_id: &str) -> Option<String> {
+        let run = st.runs.iter().find(|r| r.id == run_id).cloned()?;
+        let slot = st.jobs.get_mut(&run.job_id).filter(|s| s.schedule.is_always())?;
+        if !slot.job.enabled {
+            slot.next_due = None;
+            slot.restart_now = false;
+            return None;
+        }
+        if std::mem::take(&mut slot.restart_now) {
+            slot.restarts = 0;
+            slot.stopped.clear();
+            slot.next_due = Some(local_now());
+            return Some("the monitor starts again now: the job was changed or turned on".into());
+        }
+        match slot.job.restart_policy().decide(&run, slot.restarts) {
+            Next::Restart { after_secs, restarts } => {
+                slot.restarts = restarts;
+                slot.stopped.clear();
+                slot.next_due = Some(local_after(after_secs));
+                log!("job {}: starts again in {after_secs} s, restart {restarts} in a row", run.job_id);
+                Some(format!("the monitor starts again in {after_secs} s (restart {restarts} in a row)"))
+            }
+            Next::Stop { why, gave_up } => {
+                slot.next_due = None;
+                slot.stopped = why.clone();
+                log!("job {}: the monitor stopped: {why}", run.job_id);
+                if gave_up {
+                    self.tell_user_monitor_stopped(st, &run, &why);
+                }
+                Some(format!("the monitor stopped: {why}"))
+            }
+        }
+    }
+
+    /// A message to the user: a monitor gave up after too many restarts.
+    fn tell_user_monitor_stopped(&self, st: &mut State, run: &Run, why: &str) {
+        let last = match run.exit_code {
+            Some(code) => format!("exit code {code}"),
+            None if run.message.is_empty() => "no exit code".to_string(),
+            None => run.message.clone(),
+        };
+        let text = format!(
+            "The monitor **{job}** stopped: {why}. Its last run ended with {last}. \
+             Read its log, fix the cause, then start it again with Run Now (`{cli} run {job}`).",
+            job = run.job_id,
+            cli = self.instance.cli(),
+        );
+        let msg = Message { id: st.next_message_id, job_id: run.job_id.clone(), run_id: run.id.clone(), at: now(), text, read: false };
+        st.next_message_id += 1;
+        st.messages.push(msg);
+        message::prune(&mut st.messages, message::MAX_KEPT);
+        let _ = self.save_messages(st);
     }
 
     /// Keep the run logs within `log_budget_mb`: delete the oldest finished
@@ -910,11 +1050,31 @@ impl Engine {
         } else {
             None
         };
+        let active = runs.clone().any(|r| !r.status.is_finished());
+        let monitor = slot.schedule.is_always().then(|| {
+            let (state, message) = if active {
+                (MonitorState::Running, String::new())
+            } else if !slot.job.enabled {
+                (MonitorState::Off, String::new())
+            } else if slot.next_due.is_some() {
+                (MonitorState::Waiting, String::new())
+            } else {
+                let why = if slot.stopped.is_empty() { "it does not start again by itself" } else { slot.stopped.as_str() };
+                (MonitorState::Stopped, why.to_string())
+            };
+            MonitorView { state, restarts: slot.restarts, message }
+        });
+        let schedule_text = if slot.schedule.is_always() {
+            format!("{}, {}", slot.schedule.describe(), slot.job.restart_policy().describe())
+        } else {
+            slot.schedule.describe()
+        };
         JobView {
             secrets_allowed,
             allowed_before,
+            monitor,
             job: slot.job.clone(),
-            schedule_text: slot.schedule.describe(),
+            schedule_text,
             next_run: slot.job.enabled.then_some(slot.next_due).flatten().map(|d| d.fixed_offset()),
             last_run: runs.clone().rfind(|r| r.status.is_finished()).cloned(),
             active_run: runs.rfind(|r| !r.status.is_finished()).cloned(),
@@ -993,7 +1153,7 @@ impl Engine {
         let same_schedule = st.jobs.get(&job.id).is_some_and(|s| s.job.schedule == job.schedule);
         let next_due = if same_schedule { next_free(&st.runs, &job.id, &schedule, local_now) } else { next_due };
         let id = job.id.clone();
-        let old = st.jobs.insert(id.clone(), Slot { job, schedule, next_due });
+        let old = st.jobs.insert(id.clone(), Slot::new(job, schedule, next_due));
         if let Err(e) = self.save_jobs(&st) {
             match old {
                 Some(old) => st.jobs.insert(id, old),
@@ -1002,6 +1162,7 @@ impl Engine {
             return Err(e);
         }
         log!("job {id}: {}", if created { "added" } else { "changed" });
+        self.monitor_saved(&mut st, &id, old.as_ref(), local_now);
         let view = self.view(&st, &st.jobs[&id]);
         let missing_secrets = view
             .job
@@ -1013,6 +1174,44 @@ impl Engine {
         drop(st);
         self.notify();
         Ok(SetJobResult { job: view, created, missing_secrets })
+    }
+
+    /// After a save of the job: start a monitor, or stop the run of one
+    /// whose command changed so that it starts again with the new one.
+    fn monitor_saved(&self, st: &mut State, id: &str, old: Option<&Slot>, local_now: DateTime<Local>) {
+        let busy = st.runs.iter().rfind(|r| r.job_id == id && !r.status.is_finished()).map(|r| r.id.clone());
+        let Some(new) = st.jobs.get(id) else { return };
+        let (new_monitor, new_scope, enabled) = (new.schedule.is_always(), new.job.secret_scope(), new.job.enabled);
+        // The run of a monitor runs without a time limit: it stops when it
+        // is no monitor's any more, or when what it runs changed.
+        let mut stopped = false;
+        if let (Some(run_id), Some(old)) = (&busy, old)
+            && old.schedule.is_always()
+            && (!new_monitor || !enabled || old.job.secret_scope() != new_scope)
+        {
+            stopped = Self::cancel_locked(st, run_id, "the job changed", false);
+            if stopped {
+                self.save_runs(st);
+            }
+        }
+        if !new_monitor {
+            return;
+        }
+        let same_run = busy.is_some() && !stopped && old.is_some_and(|o| o.schedule.is_always());
+        let slot = st.jobs.get_mut(id).expect("the job was just saved");
+        if same_run {
+            // The run goes on; the new policy decides when it ends.
+            slot.restarts = old.map_or(0, |o| o.restarts);
+            return;
+        }
+        if !enabled {
+            return;
+        }
+        if busy.is_some() {
+            slot.restart_now = true;
+        } else {
+            slot.next_due = Some(local_now.with_nanosecond(0).unwrap_or(local_now));
+        }
     }
 
     pub fn remove_job(&self, id: &str) -> ApiResult<RemoveJobResult> {
@@ -1058,11 +1257,30 @@ impl Engine {
                 return Err(e);
             }
             log!("job {id}: {}", if enabled { "on" } else { "off" });
+            if st.jobs[id].schedule.is_always() {
+                self.monitor_turned(&mut st, id, enabled);
+            }
         }
         let view = self.view(&st, &st.jobs[id]);
         drop(st);
         self.notify();
         Ok(view)
+    }
+
+    /// A monitor was turned on (it starts) or off (its run stops).
+    fn monitor_turned(&self, st: &mut State, id: &str, enabled: bool) {
+        let busy = st.runs.iter().rfind(|r| r.job_id == id && !r.status.is_finished()).map(|r| r.id.clone());
+        let slot = st.jobs.get_mut(id).expect("the caller read the job");
+        slot.restarts = 0;
+        slot.stopped.clear();
+        slot.restart_now = false;
+        slot.next_due = (enabled && busy.is_none()).then(local_now);
+        if !enabled
+            && let Some(run_id) = busy
+            && Self::cancel_locked(st, &run_id, "the job was turned off", false)
+        {
+            self.save_runs(st);
+        }
     }
 
     /// A run more; with `early`, the next scheduled time runs now and does
@@ -1071,6 +1289,20 @@ impl Engine {
         let id = params.id.as_str();
         let mut st = self.lock();
         let slot = st.jobs.get(id).ok_or_else(|| not_found_job(id))?;
+        if slot.schedule.is_always() {
+            if params.early {
+                return Err(invalid(format!("job {id:?} is a monitor (@always): it has no next time; run it without early to start it")));
+            }
+            // Run Now starts a stopped monitor again, with a fresh count.
+            if !st.runs.iter().any(|r| r.job_id == id && !r.status.is_finished()) {
+                let slot = st.jobs.get_mut(id).expect("the job was just read");
+                slot.restarts = 0;
+                slot.stopped.clear();
+                slot.restart_now = false;
+                slot.next_due = None;
+            }
+        }
+        let slot = st.jobs.get(id).expect("the job was just read");
         if !params.early {
             let run = self.enqueue(&mut st, id, Trigger::Manual, None);
             drop(st);
@@ -1256,7 +1488,8 @@ impl Engine {
                 // Times that passed while paused are not caught up.
                 let local_now = Local::now();
                 let State { jobs, runs, .. } = &mut *st;
-                for slot in jobs.values_mut() {
+                // A monitor keeps its start: it waited for the resume.
+                for slot in jobs.values_mut().filter(|s| !s.schedule.is_always()) {
                     slot.next_due = next_free(runs, &slot.job.id, &slot.schedule, local_now);
                 }
                 log!("resumed");
@@ -1536,6 +1769,10 @@ fn stop_orphans(runs: &[(String, i32, DateTime<FixedOffset>)]) {
 /// the last change), so a time missed while the daemon was stopped is caught
 /// up. Without catch_up, the first time from now.
 fn first_due(job: &Job, schedule: &Schedule, last_due: Option<DateTime<FixedOffset>>, now: DateTime<Local>) -> Option<DateTime<Local>> {
+    // A monitor starts with the daemon.
+    if schedule.is_always() {
+        return Some(now);
+    }
     let base = [last_due, job.updated_at].into_iter().flatten().max().map(|t| t.with_timezone(&Local)).unwrap_or(now);
     let next = match schedule.next_after(&base.min(now)) {
         Some(t) if t <= now && !job.catch_up => schedule.next_after(&now),

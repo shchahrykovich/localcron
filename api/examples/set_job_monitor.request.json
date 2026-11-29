@@ -1,0 +1,21 @@
+{
+  "id": 1,
+  "method": "set_job",
+  "params": {
+    "job": {
+      "id": "shop-web",
+      "schedule": "@always",
+      "kind": "shell",
+      "command": "npm run dev",
+      "dir": "/Users/me/shop",
+      "restart": {
+        "on": "failure",
+        "max": 5,
+        "delay_secs": 10,
+        "stop_codes": [
+          2
+        ]
+      }
+    }
+  }
+}

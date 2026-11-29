@@ -255,6 +255,46 @@ final class SchedulePresetTests: XCTestCase {
         XCTAssertEqual(SchedulePreset.matching("@at 2026-11-05 09:00"), .once)
         XCTAssertNil(SchedulePreset.matching("0 8-18/2 * * mon-fri"))
         XCTAssertNil(SchedulePreset.matching("@daily"))
+        XCTAssertEqual(SchedulePreset.matching("@always"), .always)
+        XCTAssertEqual(SchedulePreset.always.schedule(from: "0 9 * * *"), "@always")
+    }
+}
+
+final class MonitorDraftTests: XCTestCase {
+    func testAMonitorKeepsItsRestartPolicyThroughTheEditor() throws {
+        let restart = Restart(on: .failure, max: 5, delaySecs: 10, stopCodes: [2, 78])
+        let saved = Job(id: "web", schedule: "@always", kind: .shell, command: "npm run dev", dir: "/tmp", restart: restart)
+        var draft = JobDraft(job: saved)
+        XCTAssertTrue(draft.isMonitor)
+        XCTAssertEqual(draft.stopCodesText, "2, 78")
+        XCTAssertEqual(try draft.job().get(), saved, "unchanged")
+
+        draft.maxRestarts = 0
+        draft.stopCodesText = "3 3,4"
+        XCTAssertEqual(try draft.job().get().restart, Restart(on: .failure, max: nil, delaySecs: 10, stopCodes: [3, 4]))
+        draft.stopCodesText = "two"
+        guard case .failure = draft.job() else { return XCTFail("a stop code that is no number") }
+    }
+
+    func testDefaultsSendNoPolicyAndACronJobNever() throws {
+        var draft = JobDraft(home: URL(fileURLWithPath: "/tmp"))
+        draft.id = "web"
+        draft.kind = .shell
+        draft.command = "npm run dev"
+        draft.schedule = "@always"
+        XCTAssertNil(try draft.job().get().restart, "the defaults: the daemon's own")
+        draft.maxRestarts = 3
+        XCTAssertEqual(try draft.job().get().restart, Restart(max: 3))
+        draft.schedule = "0 9 * * *"
+        XCTAssertNil(try draft.job().get().restart, "restart is for @always only")
+    }
+
+    func testARestartRunSaysWhoStartedIt() {
+        var run = try! Api.decoder.decode(Run.self, from: Data(#"{"id":"web.2","job_id":"web","trigger":"restart","status":"running","queued_at":"2026-11-29T10:00:00Z"}"#.utf8))
+        XCTAssertEqual(RunText.chip(run), "Restarted")
+        XCTAssertTrue(RunText.startedBy(run, scheduleText: nil).contains("monitor"))
+        run.trigger = .schedule
+        XCTAssertNil(RunText.chip(run))
     }
 }
 

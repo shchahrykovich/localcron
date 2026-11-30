@@ -1,6 +1,7 @@
 //! The daemon's files. Each is written whole to a temporary file and renamed,
 //! so a crash leaves the old file or the new one, never half of one.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -19,6 +20,11 @@ use serde::{Deserialize, Serialize};
 pub struct JobsFile {
     pub version: u32,
     pub jobs: Vec<Job>,
+    /// By job id: the next time of a job with a random schedule (`@random`).
+    /// The daemon chooses it when the run before it ended, and keeps it
+    /// here so that a restart does not choose another one.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chosen: BTreeMap<String, DateTime<FixedOffset>>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

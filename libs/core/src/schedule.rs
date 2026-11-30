@@ -1,6 +1,6 @@
 //! When a job runs.
 //!
-//! Four forms:
+//! Five forms:
 //! - A cron expression with five fields, `minute hour day-of-month month
 //!   day-of-week`, in the Mac's local time: `0 9 * * wed` is every Wednesday
 //!   at 09:00. Names (`jan`, `wed`), lists (`1,15`), ranges (`mon-fri`) and
@@ -11,6 +11,9 @@
 //!   when the job is saved, so the time does not move on each restart.
 //! - `@always`: a monitor, with no times. The daemon keeps it running
 //!   (`monitor`).
+//! - `@random 4/day gap 3h`: so many runs a day at random times. It has no
+//!   list of times: the daemon chooses the next one when a run ends
+//!   (`Random::pick`).
 //!
 //! Day-of-month and day-of-week follow classic cron: when both are restricted
 //! (neither starts with `*`), a day matches if either one matches.
@@ -29,6 +32,9 @@ pub enum Schedule {
     /// `@always`: a monitor. It has no times; the daemon starts it and
     /// starts it again when its run ends (`monitor::Restart`).
     Always,
+    /// `@random 4/day gap 3h`: the daemon chooses each time when the run
+    /// before it ended (`Random::pick`).
+    Random(Random),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +56,9 @@ const MONTH_NAMES: [&str; 12] =
 
 /// How far `next_after` looks ahead. `0 0 29 2 *` (29 February) runs within 8 years.
 const LOOKAHEAD_DAYS: i64 = 366 * 9;
+/// The most runs a day of `@random`.
+const MAX_RANDOM_TIMES: u32 = 100;
+const DAY_SECS: i64 = 86400;
 
 impl Schedule {
     pub fn parse(text: &str) -> Result<Self, ScheduleError> {
@@ -63,6 +72,9 @@ impl Schedule {
         if in_rest(text).is_some() {
             return Err(ScheduleError(format!("{text:?} is a time from now: @in becomes @at when the job is saved")));
         }
+        if let Some(rest) = rest_after(text, "@random") {
+            return Random::parse(rest).map(Schedule::Random);
+        }
         let expanded = match text.to_ascii_lowercase().as_str() {
             "@yearly" | "@annually" => "0 0 1 1 *".to_string(),
             "@monthly" => "0 0 1 * *".to_string(),
@@ -71,7 +83,7 @@ impl Schedule {
             "@hourly" => "0 * * * *".to_string(),
             other if other.starts_with('@') => {
                 return Err(ScheduleError(format!(
-                    "unknown schedule {text:?}: use five cron fields, @hourly, @daily, @weekly, @monthly, @yearly, @at YYYY-MM-DD HH:MM, @in 20m or @always"
+                    "unknown schedule {text:?}: use five cron fields, @hourly, @daily, @weekly, @monthly, @yearly, @at YYYY-MM-DD HH:MM, @in 20m, @random 4/day gap 3h or @always"
                 )));
             }
             _ => text.to_string(),
@@ -80,12 +92,13 @@ impl Schedule {
     }
 
     /// The first run time strictly after `after`, or None (an `@at` time
-    /// that has passed, or a date that never comes, like 31 February).
+    /// that has passed, or a date that never comes, like 31 February). Also
+    /// None for `@always` and `@random`, which have no list of times.
     pub fn next_after<Tz: TimeZone>(&self, after: &DateTime<Tz>) -> Option<DateTime<Tz>> {
         match self {
             Schedule::Cron(cron) => cron.next_after(after),
             Schedule::At(at) => earliest(&after.timezone(), at).filter(|t| t > after),
-            Schedule::Always => None,
+            Schedule::Always | Schedule::Random(_) => None,
         }
     }
 
@@ -95,6 +108,10 @@ impl Schedule {
 
     pub fn is_always(&self) -> bool {
         matches!(self, Schedule::Always)
+    }
+
+    pub fn is_random(&self) -> bool {
+        matches!(self, Schedule::Random(_))
     }
 
     /// Plain English for the menu bar app and for agents to confirm what they
@@ -107,6 +124,7 @@ impl Schedule {
             }
             Schedule::Cron(cron) => cron.describe(),
             Schedule::Always => "Always on".to_string(),
+            Schedule::Random(random) => random.describe(),
         }
     }
 }
@@ -131,21 +149,36 @@ pub fn resolve<Tz: TimeZone>(text: &str, now: &DateTime<Tz>) -> Result<String, S
 
 /// The text after `@in`, in any case.
 fn in_rest(text: &str) -> Option<&str> {
-    text.get(..3).filter(|p| p.eq_ignore_ascii_case("@in")).map(|_| &text[3..])
+    rest_after(text, "@in")
+}
+
+/// The text after `name` at the start of `text`, in any case.
+fn rest_after<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    text.get(..name.len()).filter(|p| p.eq_ignore_ascii_case(name)).map(|_| &text[name.len()..])
 }
 
 /// `20m`, `1h30m`, `1h 30m`, `45s`, `2 days`: more than zero, at most
 /// `LOOKAHEAD_DAYS`.
 fn parse_in(text: &str) -> Result<Duration, ScheduleError> {
     let bad = || ScheduleError(format!("@in needs a time from now like \"@in 20m\", \"@in 1h30m\" or \"@in 45s\", not {:?}", text.trim()));
+    let seconds = duration_secs(text).ok_or_else(bad)?;
+    if seconds == 0 || seconds > LOOKAHEAD_DAYS * 86400 {
+        return Err(bad());
+    }
+    Ok(Duration::seconds(seconds))
+}
+
+/// `20m`, `1h30m`, `1h 30m`, `45s`, `2 days` in seconds. None when the text
+/// is not such a time, or is too long to count.
+fn duration_secs(text: &str) -> Option<i64> {
     let mut rest = text.trim();
     if rest.is_empty() {
-        return Err(bad());
+        return None;
     }
     let mut seconds: i64 = 0;
     while !rest.is_empty() {
         let digits = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        let n: i64 = rest[..digits].parse().map_err(|_| bad())?;
+        let n: i64 = rest[..digits].parse().ok()?;
         rest = rest[digits..].trim_start();
         let letters = rest.find(|c: char| !c.is_ascii_alphabetic()).unwrap_or(rest.len());
         let unit = match rest[..letters].to_ascii_lowercase().as_str() {
@@ -153,15 +186,35 @@ fn parse_in(text: &str) -> Result<Duration, ScheduleError> {
             "m" | "min" | "mins" | "minute" | "minutes" => 60,
             "h" | "hr" | "hrs" | "hour" | "hours" => 3600,
             "d" | "day" | "days" => 86400,
-            _ => return Err(bad()),
+            _ => return None,
         };
         rest = rest[letters..].trim_start();
-        seconds = n.checked_mul(unit).and_then(|s| seconds.checked_add(s)).ok_or_else(bad)?;
+        seconds = n.checked_mul(unit).and_then(|s| seconds.checked_add(s))?;
     }
-    if seconds == 0 || seconds > LOOKAHEAD_DAYS * 86400 {
-        return Err(bad());
+    Some(seconds)
+}
+
+/// "3 hours", "1 hour 30 minutes", "45 seconds".
+fn duration_words(secs: i64) -> String {
+    let parts = [(secs / 3600, "hour"), (secs % 3600 / 60, "minute"), (secs % 60, "second")];
+    let words: Vec<String> =
+        parts.iter().filter(|(n, _)| *n > 0).map(|(n, unit)| format!("{n} {unit}{}", if *n == 1 { "" } else { "s" })).collect();
+    words.join(" ")
+}
+
+/// `09:00` as seconds after midnight. `24:00` is the end of the day.
+fn clock_secs(text: &str) -> Option<i64> {
+    let (h, m) = text.split_once(':')?;
+    let digits = |s: &str| (1..=2).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(h) || !digits(m) {
+        return None;
     }
-    Ok(Duration::seconds(seconds))
+    let (h, m): (i64, i64) = (h.parse().ok()?, m.parse().ok()?);
+    (m < 60 && (h < 24 || (h == 24 && m == 0))).then_some(h * 3600 + m * 60)
+}
+
+fn clock_text(secs: i64) -> String {
+    format!("{:02}:{:02}", secs / 3600, secs % 3600 / 60)
 }
 
 /// The local time as an instant. In the autumn hour that happens twice, the
@@ -171,6 +224,137 @@ fn earliest<Tz: TimeZone>(tz: &Tz, t: &NaiveDateTime) -> Option<DateTime<Tz>> {
         LocalResult::Single(t) => Some(t),
         LocalResult::Ambiguous(first, _) => Some(first),
         LocalResult::None => None,
+    }
+}
+
+/// `@random 4/day gap 3h 09:00-21:00`: so many runs a day, at times chosen
+/// one by one (`pick`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Random {
+    /// Runs a day, 1 to `MAX_RANDOM_TIMES`.
+    times: u32,
+    /// The least time from the end of a run to the start of the next one.
+    gap_secs: i64,
+    /// A run starts from `from_secs` after midnight up to, not at, `to_secs`.
+    from_secs: i64,
+    to_secs: i64,
+}
+
+impl Random {
+    /// The words after `@random`, in any order: `4/day`, `gap 3h`,
+    /// `09:00-21:00`. Only the runs a day are needed.
+    fn parse(text: &str) -> Result<Self, ScheduleError> {
+        let bad = |why: String| {
+            ScheduleError(format!(
+                "@random {why}. Write it like \"@random 1/day\", \"@random 4/day gap 3h\" or \"@random 4/day gap 3h 09:00-21:00\""
+            ))
+        };
+        let (mut times, mut gap_secs, mut window) = (None, 0, (0, DAY_SECS));
+        let mut words = text.split_whitespace();
+        while let Some(word) = words.next() {
+            let word = word.to_ascii_lowercase();
+            if let Some(n) = word.strip_suffix("/day") {
+                let n = n.parse().ok().filter(|n| (1..=MAX_RANDOM_TIMES).contains(n));
+                times = Some(n.ok_or_else(|| bad(format!("takes 1 to {MAX_RANDOM_TIMES} runs a day, not {word:?}")))?);
+            } else if word == "gap" {
+                let secs = words.next().and_then(duration_secs).filter(|secs| *secs < DAY_SECS);
+                gap_secs = secs.ok_or_else(|| bad("needs a time shorter than a day after gap, like \"gap 3h\" or \"gap 1h30m\"".into()))?;
+            } else if let Some((from, to)) = word.split_once('-') {
+                let both = clock_secs(from).zip(clock_secs(to)).filter(|(from, to)| from < to);
+                window = both.ok_or_else(|| bad(format!("needs a part of the day like 09:00-21:00, not {word:?}")))?;
+            } else {
+                return Err(bad(format!("does not know {word:?}")));
+            }
+        }
+        let times = times.ok_or_else(|| bad("needs the runs a day, like 4/day".into()))?;
+        let random = Random { times, gap_secs, from_secs: window.0, to_secs: window.1 };
+        // After the gaps, the last run of the day still needs a minute to start in.
+        if gap_secs * i64::from(times - 1) > window.1 - window.0 - 60 {
+            let part = if random.whole_day() { "a day".to_string() } else { format!("{}-{}", clock_text(window.0), clock_text(window.1)) };
+            return Err(bad(format!("cannot fit {times} runs that are {} apart into {part}", duration_words(gap_secs))));
+        }
+        Ok(random)
+    }
+
+    fn whole_day(&self) -> bool {
+        (self.from_secs, self.to_secs) == (0, DAY_SECS)
+    }
+
+    /// "4 times a day at random times, at least 3 hours apart, between
+    /// 09:00 and 21:00".
+    fn describe(&self) -> String {
+        let mut text = match self.times {
+            1 => "Once a day at a random time".to_string(),
+            n => format!("{n} times a day at random times"),
+        };
+        if self.gap_secs > 0 {
+            text += &format!(", at least {} apart", duration_words(self.gap_secs));
+        }
+        if !self.whole_day() {
+            text += &format!(", between {} and {}", clock_text(self.from_secs), clock_text(self.to_secs));
+        }
+        text
+    }
+
+    /// When the next run starts, chosen after the run before it ended: a
+    /// whole minute after `now`.
+    ///
+    /// - `last_end`: when the last run of the schedule ended. The next one
+    ///   starts no sooner than the gap after it.
+    /// - `started`: when the runs of the schedule started. Those of a day
+    ///   are counted, so the day gets its runs and no more.
+    /// - `roll`: a random number from 0 up to, not with, 1.
+    ///
+    /// The runs the day still owes are that many random points in the time
+    /// it has left, each one the gap after the one before. The time chosen
+    /// here is the first of them, so each choice sees how the day really
+    /// went: a run that took long, a Mac that slept. When not all of them
+    /// fit any more, the day has fewer runs; when none fits, the time is in
+    /// the next day.
+    pub fn pick<Tz: TimeZone>(
+        &self,
+        now: &DateTime<Tz>,
+        last_end: Option<&DateTime<Tz>>,
+        started: &[DateTime<Tz>],
+        roll: f64,
+    ) -> Option<DateTime<Tz>> {
+        let tz = now.timezone();
+        let gap = Duration::seconds(self.gap_secs);
+        let free = last_end.map(|end| end.clone() + gap).filter(|free| free > now).unwrap_or_else(|| now.clone()).naive_local();
+        // Whole minutes, as cron has them: `free` itself, or the first one after it.
+        let floor = free.with_second(0)?.with_nanosecond(0)?;
+        let mut first = if floor < free { floor + Duration::minutes(1) } else { floor };
+        if first <= now.naive_local() {
+            first += Duration::minutes(1);
+        }
+        let mut day = first.date();
+        // The day of `first`, or the one after it when that day has no room:
+        // a gap is shorter than a day.
+        for _ in 0..3 {
+            let midnight = day.and_time(NaiveTime::MIN);
+            let open = (midnight + Duration::seconds(self.from_secs)).max(first);
+            let last = midnight + Duration::seconds(self.to_secs) - Duration::minutes(1);
+            let done = started.iter().filter(|t| t.naive_local().date() == day).count() as u32;
+            // With `left` runs to come, this one starts early enough for
+            // the gaps of the others.
+            let latest = |left: u32| last - gap * (left as i32 - 1);
+            let mut left = self.times.saturating_sub(done);
+            while left > 0 && open > latest(left) {
+                left -= 1;
+            }
+            if left > 0 {
+                let room = (latest(left) - open).num_minutes();
+                // The first of `left` random points in `room`.
+                let share = 1.0 - (1.0 - roll.clamp(0.0, 1.0)).powf(1.0 / f64::from(left));
+                let at = open + Duration::minutes((((room + 1) as f64 * share) as i64).min(room));
+                // An hour that does not exist (the clock goes forward): the next one.
+                let found = earliest(&tz, &at).or_else(|| earliest(&tz, &(at + Duration::hours(1))))?;
+                // An hour that comes twice (the clock goes back) may give the first one, already past.
+                return Some(if found > *now { found } else { now.clone() + Duration::minutes(1) });
+            }
+            day = day.succ_opt()?;
+        }
+        None
     }
 }
 
@@ -386,6 +570,193 @@ mod tests {
             assert_eq!(s.describe(), "Always on");
         }
         assert_eq!(resolve("@always", &at("2026-10-28 08:59")).unwrap(), "@always");
+    }
+
+    fn random(text: &str) -> Random {
+        match Schedule::parse(text).unwrap() {
+            Schedule::Random(random) => random,
+            other => panic!("{text}: {other:?}"),
+        }
+    }
+
+    /// The time `random` chooses at `now`, as text. `ended` is the end of
+    /// the last run; `started` are the starts of the runs so far.
+    fn picked(text: &str, now: &str, ended: Option<&str>, started: &[&str], roll: f64) -> String {
+        let started: Vec<DateTime<Utc>> = started.iter().map(|s| at(s)).collect();
+        let found = random(text).pick(&at(now), ended.map(at).as_ref(), &started, roll).unwrap();
+        found.format("%Y-%m-%d %H:%M").to_string()
+    }
+
+    /// The last time a choice can give. A real roll is always less than 1.
+    const LAST: f64 = 1.0;
+
+    #[test]
+    fn random_has_no_list_of_times() {
+        for text in ["@random 4/day gap 3h", " @RANDOM 4/Day GAP 3H "] {
+            let s = Schedule::parse(text).unwrap();
+            assert!(s.is_random() && !s.is_once() && !s.is_always());
+            assert_eq!(s.next_after(&at("2026-10-28 08:59")), None);
+        }
+        assert_eq!(resolve("@random 1/day", &at("2026-10-28 08:59")).unwrap(), "@random 1/day");
+    }
+
+    #[test]
+    fn random_in_words() {
+        let d = |s: &str| Schedule::parse(s).unwrap().describe();
+        assert_eq!(d("@random 1/day"), "Once a day at a random time");
+        assert_eq!(d("@random 4/day gap 3h"), "4 times a day at random times, at least 3 hours apart");
+        assert_eq!(d("@random 2/day gap 1h30m"), "2 times a day at random times, at least 1 hour 30 minutes apart");
+        assert_eq!(d("@random 09:00-21:00 gap 90m 3/day"), "3 times a day at random times, at least 1 hour 30 minutes apart, between 09:00 and 21:00");
+        assert_eq!(d("@random 1/day 9:00-24:00"), "Once a day at a random time, between 09:00 and 24:00");
+    }
+
+    #[test]
+    fn random_errors_say_how_to_write_it() {
+        let e = |s: &str| Schedule::parse(s).unwrap_err().0;
+        for bad in [
+            "@random",
+            "@random 0/day",
+            "@random 101/day",
+            "@random four/day",
+            "@random 4/day gap",
+            "@random 4/day gap soon",
+            "@random 4/day gap 24h",
+            "@random 4/day often",
+            "@random 4/day 21:00-09:00",
+            "@random 4/day 09:00-25:00",
+            "@random 4/day 09:60-21:00",
+            "@random 4/day gap 1h 30m",
+        ] {
+            assert!(e(bad).contains("@random 4/day gap 3h"), "{bad}: {}", e(bad));
+        }
+        assert!(e("@random gap 3h").contains("runs a day"));
+        // 3 gaps of 8 hours leave no minute of the day for the last run.
+        assert!(e("@random 4/day gap 8h").contains("cannot fit 4 runs that are 8 hours apart into a day"));
+        assert!(e("@random 2/day gap 3h 09:00-12:00").contains("into 09:00-12:00"));
+        assert!(Schedule::parse("@random 4/day gap 7h59m").is_ok());
+        assert!(Schedule::parse("@random 2/day gap 2h59m 09:00-12:00").is_ok());
+    }
+
+    #[test]
+    fn the_first_random_time_leaves_room_for_the_others() {
+        // 4 runs, 3 gaps of 3 hours: the first one starts by 14:59.
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 00:00", None, &[], 0.0), "2026-10-28 00:01");
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 00:00", None, &[], LAST), "2026-10-28 14:59");
+        // The least of 4 random points in 15 hours: half of the choices are in the first 2.4 hours.
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 00:00", None, &[], 0.5), "2026-10-28 02:24");
+        assert_eq!(picked("@random 1/day", "2026-10-28 00:00", None, &[], 0.5), "2026-10-28 12:00");
+        assert_eq!(picked("@random 1/day", "2026-10-28 00:00", None, &[], LAST), "2026-10-28 23:59");
+    }
+
+    #[test]
+    fn the_next_random_time_waits_for_the_gap_after_the_last_end() {
+        // The first run started 08:00 and ended 08:30: 3 are left, from 11:30 to 17:59.
+        let (text, started) = ("@random 4/day gap 3h", ["2026-10-28 08:00"]);
+        assert_eq!(picked(text, "2026-10-28 08:30", Some("2026-10-28 08:30"), &started, 0.0), "2026-10-28 11:30");
+        assert_eq!(picked(text, "2026-10-28 08:30", Some("2026-10-28 08:30"), &started, LAST), "2026-10-28 17:59");
+        // The gap is over already: from now on.
+        assert_eq!(picked(text, "2026-10-28 13:10", Some("2026-10-28 08:30"), &started, 0.0), "2026-10-28 13:11");
+    }
+
+    #[test]
+    fn a_day_that_has_its_runs_gets_no_more() {
+        assert_eq!(picked("@random 1/day", "2026-10-28 10:05", Some("2026-10-28 10:05"), &["2026-10-28 10:00"], 0.0), "2026-10-29 00:00");
+        assert_eq!(picked("@random 1/day", "2026-10-28 10:05", Some("2026-10-28 10:05"), &["2026-10-28 10:00"], LAST), "2026-10-29 23:59");
+        // The gap goes over midnight: the last run ended 23:00.
+        let started = ["2026-10-28 01:00", "2026-10-28 07:00", "2026-10-28 15:00", "2026-10-28 22:50"];
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 23:00", Some("2026-10-28 23:00"), &started, 0.0), "2026-10-29 02:00");
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 23:00", Some("2026-10-28 23:00"), &started, LAST), "2026-10-29 14:59");
+    }
+
+    #[test]
+    fn a_late_day_has_fewer_runs() {
+        // At 22:00 only one run fits before midnight.
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 22:00", None, &[], 0.0), "2026-10-28 22:01");
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 22:00", None, &[], LAST), "2026-10-28 23:59");
+        // At 18:00 two fit: the first one by 20:59. At 17:00 three fit: the first one by 17:59.
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 18:00", None, &[], LAST), "2026-10-28 20:59");
+        assert_eq!(picked("@random 4/day gap 3h", "2026-10-28 17:00", None, &[], LAST), "2026-10-28 17:59");
+    }
+
+    #[test]
+    fn random_times_stay_in_their_part_of_the_day() {
+        let text = "@random 2/day gap 2h 09:00-21:00";
+        assert_eq!(picked(text, "2026-10-28 07:00", None, &[], 0.0), "2026-10-28 09:00");
+        assert_eq!(picked(text, "2026-10-28 07:00", None, &[], LAST), "2026-10-28 18:59");
+        assert_eq!(picked(text, "2026-10-28 18:30", Some("2026-10-28 18:30"), &["2026-10-28 18:00"], 0.0), "2026-10-28 20:30");
+        assert_eq!(picked(text, "2026-10-28 18:30", Some("2026-10-28 18:30"), &["2026-10-28 18:00"], LAST), "2026-10-28 20:59");
+        // The gap ends after 21:00, or it is after 21:00: the next time is in the next day.
+        assert_eq!(picked(text, "2026-10-28 19:30", Some("2026-10-28 19:30"), &["2026-10-28 19:00"], 0.0), "2026-10-29 09:00");
+        assert_eq!(picked(text, "2026-10-28 21:30", None, &[], 0.0), "2026-10-29 09:00");
+    }
+
+    #[test]
+    fn random_times_are_after_now_to_the_minute() {
+        let now = Utc.with_ymd_and_hms(2026, 10, 28, 14, 7, 13).unwrap();
+        let found = random("@random 1/day").pick(&now, None, &[], 0.0).unwrap();
+        assert_eq!(found, at("2026-10-28 14:08"));
+        // The gap ends at 15:30:20: the first whole minute after it.
+        let ended = Utc.with_ymd_and_hms(2026, 10, 28, 12, 30, 20).unwrap();
+        let found = random("@random 4/day gap 3h").pick(&now, Some(&ended), &[at("2026-10-28 12:00")], 0.0).unwrap();
+        assert_eq!(found, at("2026-10-28 15:31"));
+    }
+
+    /// 60 days of runs, each chosen when the one before it ended.
+    fn days_of_runs(text: &str, run_minutes: i64) -> Vec<(DateTime<Utc>, DateTime<Utc>)> {
+        let random = random(text);
+        let mut seed: u64 = 42;
+        let mut now = at("2026-10-28 00:00");
+        let mut runs: Vec<(DateTime<Utc>, DateTime<Utc>)> = Vec::new();
+        while now < at("2026-12-27 00:00") {
+            // A small generator: the test gives the same times every time.
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let roll = (seed >> 11) as f64 / (1u64 << 53) as f64;
+            let started: Vec<DateTime<Utc>> = runs.iter().map(|r| r.0).collect();
+            let start = random.pick(&now, runs.last().map(|r| &r.1), &started, roll).unwrap();
+            assert!(start > now, "{start} is not after {now}");
+            now = start + Duration::minutes(run_minutes);
+            runs.push((start, now));
+        }
+        runs
+    }
+
+    fn per_day(runs: &[(DateTime<Utc>, DateTime<Utc>)]) -> Vec<usize> {
+        let first = runs[0].0.date_naive();
+        let mut days = vec![0; 60];
+        for (start, _) in runs {
+            let day = (start.date_naive() - first).num_days() as usize;
+            if day < days.len() {
+                days[day] += 1;
+            }
+        }
+        days
+    }
+
+    #[test]
+    fn every_day_gets_its_random_runs_with_their_gaps() {
+        let runs = days_of_runs("@random 4/day gap 3h", 0);
+        assert_eq!(per_day(&runs), vec![4; 60]);
+        for pair in runs.windows(2) {
+            assert!(pair[1].0 - pair[0].1 >= Duration::hours(3), "{} then {}", pair[0].1, pair[1].0);
+        }
+        // Not a fixed pattern: the first run of the day comes at many times.
+        let firsts: std::collections::BTreeSet<u32> = runs.iter().step_by(4).map(|r| r.0.hour()).collect();
+        assert!(firsts.len() >= 6, "{firsts:?}");
+    }
+
+    #[test]
+    fn long_runs_keep_the_gap_and_never_add_a_run() {
+        // A run of 50 minutes takes room from the day: the gap counts from its end.
+        let runs = days_of_runs("@random 4/day gap 3h 08:00-22:00", 50);
+        for pair in runs.windows(2) {
+            assert!(pair[1].0 - pair[0].1 >= Duration::hours(3), "{} then {}", pair[0].1, pair[1].0);
+        }
+        for (start, _) in &runs {
+            assert!((8..22).contains(&start.hour()), "{start}");
+        }
+        let days = per_day(&runs);
+        assert!(days.iter().all(|n| (1..=4).contains(n)), "{days:?}");
+        assert!(days.iter().sum::<usize>() >= 60 * 3, "{days:?}");
     }
 
     #[test]

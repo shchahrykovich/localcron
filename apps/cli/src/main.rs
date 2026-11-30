@@ -196,7 +196,8 @@ struct AddArgs {
     /// a-z, 0-9 and '-': weekly-deps-check.
     id: String,
     /// Cron in local time ("0 9 * * wed"), @daily, @weekly, once "@at 2026-11-05 09:00", once from now "@in 20m",
-    /// or @always: a monitor that runs all the time and starts again when its run ends.
+    /// @always: a monitor that runs all the time and starts again when its run ends, or random times:
+    /// "@random 4/day gap 3h" (4 runs a day, at least 3 hours apart), "@random 1/day 09:00-21:00".
     #[arg(long, short)]
     schedule: String,
     /// A shell command.
@@ -472,6 +473,9 @@ fn run(cli: Cli, instance: &Instance, paths: &Paths) -> anyhow::Result<ExitCode>
                 println!("{}", p.description);
                 for t in &p.next {
                     println!("  {}", when(t));
+                }
+                if p.next.is_empty() && p.description.contains("random") {
+                    println!("  no list of times: the next time is chosen when a run ends");
                 }
             }
         }

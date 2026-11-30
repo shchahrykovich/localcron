@@ -117,6 +117,9 @@ public struct JobDraft: Equatable, Sendable {
     /// The schedule makes a monitor: `@always`.
     public var isMonitor: Bool { schedule.trimmingCharacters(in: .whitespaces).lowercased() == Job.always }
 
+    /// The schedule has random times: `@random 4/day gap 3h`.
+    public var isRandom: Bool { Job.isRandom(schedule) }
+
     /// The restart policy of a monitor; nil for the defaults, so the job
     /// JSON stays as small as the daemon writes it.
     public func restart() -> Result<Restart?, ApiError> {

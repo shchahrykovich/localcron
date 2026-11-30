@@ -55,8 +55,9 @@ fn is_false(b: &bool) -> bool {
 pub struct Job {
     /// a-z, 0-9 and '-': `weekly-deps-check`.
     pub id: String,
-    /// A cron expression, `@at YYYY-MM-DD HH:MM[:SS]` in local time, or
-    /// `@always` for a monitor. The daemon saves `@in 20m` as `@at`.
+    /// A cron expression, `@at YYYY-MM-DD HH:MM[:SS]` in local time,
+    /// `@random 4/day gap 3h` for random times, or `@always` for a monitor.
+    /// The daemon saves `@in 20m` as `@at`.
     pub schedule: String,
     pub kind: JobKind,
     /// `shell` only.

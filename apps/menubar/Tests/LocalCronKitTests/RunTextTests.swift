@@ -163,6 +163,18 @@ final class CalendarLayoutTests: XCTestCase {
         XCTAssertNil(left["done"], "a job with no next run has no planned time")
     }
 
+    /// A random schedule has no list of times: the daemon chooses the next
+    /// one when a run ends, so that one is all the calendar can show.
+    func testARandomJobPlansOnlyTheTimeTheDaemonChose() {
+        let chosen = ApiDate.parse("2026-10-30T14:37:00Z")!
+        let daily = ApiDate.parse("2026-10-30T21:00:00Z")!
+        let times: [String: [Date]] = ["posts": [], "running": [], "daily": [daily]]
+        let left = PlannedTimes.from(times, next: ["posts": chosen, "daily": daily], random: ["posts", "running"])
+        XCTAssertEqual(left["posts"], [chosen])
+        XCTAssertNil(left["running"], "while its run runs, a random job has no next time")
+        XCTAssertEqual(left["daily"], [daily])
+    }
+
     func testTheMonthStartsOnMondayAndFillsWholeWeeks() {
         let days = MonthGrid.days(of: testNow, calendar: utcCalendar)
         XCTAssertEqual(days.count, 35)
@@ -257,6 +269,13 @@ final class SchedulePresetTests: XCTestCase {
         XCTAssertNil(SchedulePreset.matching("@daily"))
         XCTAssertEqual(SchedulePreset.matching("@always"), .always)
         XCTAssertEqual(SchedulePreset.always.schedule(from: "0 9 * * *"), "@always")
+        XCTAssertEqual(SchedulePreset.matching("@random 4/day gap 3h"), .random)
+        XCTAssertEqual(SchedulePreset.matching(" @RANDOM 1/day"), .random)
+        XCTAssertEqual(SchedulePreset.random.schedule(from: "0 9 * * *"), "@random 1/day")
+        XCTAssertEqual(SchedulePreset.random.schedule(from: "@random 4/day gap 3h"), "@random 4/day gap 3h", "the user's random schedule stays")
+        XCTAssertTrue(Job.isRandom("@random 4/day gap 3h 09:00-21:00"))
+        XCTAssertFalse(Job.isRandom("0 9 * * *"))
+        XCTAssertFalse(Job.isRandom("@always"))
     }
 }
 

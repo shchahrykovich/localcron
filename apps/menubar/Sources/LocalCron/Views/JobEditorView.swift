@@ -243,6 +243,9 @@ struct JobEditorView: View {
                 Text(p.description).font(.system(size: 12, weight: .medium))
                 if draft.isMonitor {
                     hint("Runs all the time: it starts when you save it, and again when its run ends.")
+                } else if draft.isRandom {
+                    hint("No list of times: LocalCron chooses the next time when a run ends, and shows it as the job's next run. "
+                        + "The gap is from the end of a run to the start of the next one.")
                 } else if times.isEmpty {
                     Text("This schedule never runs again.").font(.system(size: 11)).foregroundStyle(Theme.warningText)
                 } else {
@@ -254,7 +257,7 @@ struct JobEditorView: View {
             Text(e.localizedDescription).font(.system(size: 11)).foregroundStyle(Theme.dangerText)
         case nil:
             hint("Cron: minute hour day-of-month month day-of-week, in local time. Once: @at 2026-11-05 09:00, or @in 20m from now. "
-                + "@always: a monitor that runs all the time.")
+                + "Random times: @random 4/day gap 3h, or @random 1/day 09:00-21:00. @always: a monitor that runs all the time.")
         }
     }
 

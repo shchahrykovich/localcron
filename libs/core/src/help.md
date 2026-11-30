@@ -101,10 +101,32 @@ Five fields in local time: `minute hour day-of-month month day-of-week`.
 | `@daily`, `@weekly`, `@hourly` | Short forms |
 | `@at 2026-11-05 09:00` | Once |
 | `@in 20m`, `@in 1h30m`, `@in 45s` | Once, that long from now (saved as `@at`) |
+| `@random 1/day` | Once a day at a random time |
+| `@random 4/day gap 3h` | 4 times a day at random times, at least 3 hours apart |
+| `@random 4/day gap 3h 09:00-21:00` | The same, only between 09:00 and 21:00 |
 | `@always` | A monitor: runs all the time, and starts again when its run ends |
 
 When both day-of-month and day-of-week are set, a day matches if either one
 matches, as in classic cron. Check a schedule with `{{CLI}} next "0 9 * * wed"`.
+
+## Random times
+
+`@random 4/day gap 3h` runs a job 4 times a day at times LocalCron chooses
+(the **Random** button in the editor). It has no list of times: LocalCron
+chooses the next time when a run ends, and shows it as the job's next run.
+
+- `N/day`: the runs a day, 1 to 100.
+- `gap 3h`: the least time from the end of a run to the start of the next
+  one, also over midnight. Without it, two runs can be minutes apart.
+- `09:00-21:00`: a run starts only in this part of the day. Without it, at
+  any time of the day.
+- A day has fewer runs when they do not fit any more: the job was added
+  late in the day, or its runs took long.
+- A time the Mac slept through runs when it wakes, as for every job.
+- Run Now is outside the schedule: it is not one of the day's runs. Run the
+  chosen time now with `--early`; the next time is chosen when that run ends.
+- The chosen time stays when LocalCron starts again, and when the job is
+  saved with the same schedule. A new schedule gets a new time.
 
 ## Monitors
 

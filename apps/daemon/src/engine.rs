@@ -100,7 +100,8 @@ struct Slot {
     job: Job,
     schedule: Schedule,
     /// For a monitor (`@always`): when it starts (again); None while its run
-    /// runs, or when it is stopped.
+    /// runs, or when it is stopped. For a random job (`@random`): the time
+    /// `choose_random` chose, kept in `jobs.json`; None while its run runs.
     next_due: Option<DateTime<Local>>,
     /// A monitor's restarts in a row (`monitor::Restart::decide`). Kept in
     /// memory only: a monitor starts fresh when the daemon starts.
@@ -218,7 +219,13 @@ impl Engine {
                 }
             };
             let last_due = runs_file.runs.iter().filter(|r| r.job_id == job.id).filter_map(|r| r.due_at).max();
-            let next_due = first_due(&job, &schedule, last_due.max(config.resumed_at), local_now);
+            let next_due = if schedule.is_random() {
+                // The time chosen before the daemon stopped. It is removed from
+                // the file when a run takes it, so it is not run twice.
+                jobs_file.chosen.get(&job.id).map(|t| t.with_timezone(&Local))
+            } else {
+                first_due(&job, &schedule, last_due.max(config.resumed_at), local_now)
+            };
             jobs.insert(job.id.clone(), Slot::new(job, schedule, next_due));
         }
         let next_seq = runs_file.next_seq.max(1);
@@ -309,11 +316,13 @@ impl Engine {
                 continue;
             }
             let late = local_now - due_at > LATE;
+            // None for a random job: its next time is chosen when this run ends.
             slot.next_due = slot.schedule.next_after(&local_now);
             if slot.schedule.is_once() {
                 slot.job.enabled = false;
                 jobs_changed = true;
             }
+            jobs_changed |= slot.schedule.is_random();
             if paused {
                 if slot.schedule.is_once() {
                     log!("job {id}: missed {due_at}, LocalCron is paused");
@@ -327,6 +336,9 @@ impl Engine {
             let trigger = if late { Trigger::CatchUp } else { Trigger::Schedule };
             self.enqueue(st, &id, trigger, Some(due_at.fixed_offset()));
         }
+        // A random job whose time did not start a run (paused, missed,
+        // skipped) or whose run was canceled in the queue gets a new time.
+        jobs_changed |= choose_all_random(st, local_now);
         if jobs_changed {
             let _ = self.save_jobs(st);
         }
@@ -855,7 +867,8 @@ impl Engine {
         if done {
             self.remove_done(&mut st, &job_id);
         }
-        if let Some(line) = self.after_monitor_run(&mut st, run_id)
+        let line = self.after_monitor_run(&mut st, run_id).or_else(|| self.after_random_run(&mut st, &job_id));
+        if let Some(line) = line
             && let Some(run) = st.runs.iter_mut().find(|r| r.id == run_id)
             && let Some(path) = &run.log
         {
@@ -904,6 +917,19 @@ impl Engine {
                 Some(format!("the monitor stopped: {why}"))
             }
         }
+    }
+
+    /// A run of a random job (`@random`) ended: choose its next time now,
+    /// from this end. Returns a line for the end of the run log.
+    fn after_random_run(&self, st: &mut State, job_id: &str) -> Option<String> {
+        let State { jobs, runs, .. } = &mut *st;
+        let slot = jobs.get_mut(job_id).filter(|s| s.job.enabled)?;
+        if !choose_random(slot, runs, Local::now()) {
+            return None;
+        }
+        let next = slot.next_due?;
+        let _ = self.save_jobs(st);
+        Some(format!("the next run is at {}, chosen at random", next.format("%Y-%m-%d %H:%M")))
     }
 
     /// A message to the user: a monitor gave up after too many restarts.
@@ -998,7 +1024,13 @@ impl Engine {
     }
 
     fn save_jobs(&self, st: &State) -> ApiResult<()> {
-        let file = JobsFile { version: 1, jobs: st.jobs.values().map(|s| s.job.clone()).collect() };
+        let chosen = st
+            .jobs
+            .values()
+            .filter(|s| s.schedule.is_random())
+            .filter_map(|s| s.next_due.map(|at| (s.job.id.clone(), at.fixed_offset())))
+            .collect();
+        let file = JobsFile { version: 1, jobs: st.jobs.values().map(|s| s.job.clone()).collect(), chosen };
         store::save(&self.paths.jobs(), &file).map_err(|e| {
             log!("cannot save {}: {e}", self.paths.jobs().display());
             internal(format!("cannot save {}: {e}", self.paths.jobs().display()))
@@ -1150,10 +1182,16 @@ impl Engine {
             job.icon = old.job.icon.clone();
             job.icon_colors = old.job.icon_colors;
         }
-        let same_schedule = st.jobs.get(&job.id).is_some_and(|s| s.job.schedule == job.schedule);
-        let next_due = if same_schedule { next_free(&st.runs, &job.id, &schedule, local_now) } else { next_due };
+        // The same schedule keeps its times: a time an early run took, and
+        // the time a random job has now.
+        let next_due = match st.jobs.get(&job.id).filter(|s| s.job.schedule == job.schedule) {
+            Some(old) => next_again(&st.runs, old, local_now),
+            None => next_due,
+        };
         let id = job.id.clone();
         let old = st.jobs.insert(id.clone(), Slot::new(job, schedule, next_due));
+        // A new random job gets its first time now, so the reply has it.
+        choose_all_random(&mut st, local_now);
         if let Err(e) = self.save_jobs(&st) {
             match old {
                 Some(old) => st.jobs.insert(id, old),
@@ -1247,10 +1285,14 @@ impl Engine {
         let slot = jobs.get_mut(id).ok_or_else(|| not_found_job(id))?;
         let before = (slot.job.enabled, slot.job.updated_at, slot.next_due);
         if slot.job.enabled != enabled {
-            let next_due = next_free(runs, id, &slot.schedule, Local::now());
+            let local_now = Local::now();
+            let next_due = next_again(runs, slot, local_now);
             slot.job.enabled = enabled;
             slot.job.updated_at = Some(now());
             slot.next_due = next_due;
+            if enabled {
+                choose_random(slot, runs, local_now);
+            }
             if let Err(e) = self.save_jobs(&st) {
                 let slot = st.jobs.get_mut(id).expect("the job was just read");
                 (slot.job.enabled, slot.job.updated_at, slot.next_due) = before;
@@ -1315,9 +1357,12 @@ impl Engine {
         let run = self.enqueue(&mut st, id, Trigger::Early, Some(due.fixed_offset()));
         if run.status == RunStatus::Queued {
             let slot = st.jobs.get_mut(id).expect("the job was just read");
+            // None for a random job: its next time is chosen when this run ends.
             slot.next_due = slot.schedule.next_after(&due);
             if slot.schedule.is_once() {
                 slot.job.enabled = false;
+            }
+            if slot.schedule.is_once() || slot.schedule.is_random() {
                 let _ = self.save_jobs(&st);
             }
             log!("job {id}: {due} runs early; next {:?}", st.jobs[id].next_due);
@@ -1490,7 +1535,7 @@ impl Engine {
                 let State { jobs, runs, .. } = &mut *st;
                 // A monitor keeps its start: it waited for the resume.
                 for slot in jobs.values_mut().filter(|s| !s.schedule.is_always()) {
-                    slot.next_due = next_free(runs, &slot.job.id, &slot.schedule, local_now);
+                    slot.next_due = next_again(runs, slot, local_now);
                 }
                 log!("resumed");
             }
@@ -1790,6 +1835,57 @@ fn next_free(runs: &[Run], job_id: &str, schedule: &Schedule, now: DateTime<Loca
     let taken = runs.iter().filter(|r| r.job_id == job_id && r.trigger == Trigger::Early).filter_map(|r| r.due_at).max();
     let after = taken.map(|t| t.with_timezone(&Local)).filter(|t| *t > now).unwrap_or(now);
     schedule.next_after(&after)
+}
+
+/// The job's next time when its schedule did not change: it was turned on,
+/// LocalCron was resumed, or the job was saved with the same schedule.
+fn next_again(runs: &[Run], slot: &Slot, now: DateTime<Local>) -> Option<DateTime<Local>> {
+    if slot.schedule.is_random() {
+        // The time it has stays while it is ahead; `choose_random` gives a new one.
+        return slot.next_due.filter(|at| *at > now);
+    }
+    next_free(runs, &slot.job.id, &slot.schedule, now)
+}
+
+/// A random number from 0 up to, not with, 1.
+fn roll() -> f64 {
+    // SAFETY: arc4random takes nothing and returns a number.
+    f64::from(unsafe { libc::arc4random() }) / (f64::from(u32::MAX) + 1.0)
+}
+
+/// Give a random job (`@random`) that has no next time one. Not while a run
+/// of its schedule is queued or running: the time is chosen when that run
+/// ends, from its end. A run someone asked for (Run Now) is outside the
+/// schedule: it does not count for the day, and no gap follows it. Returns
+/// whether a time was chosen; the caller saves the jobs then.
+fn choose_random(slot: &mut Slot, runs: &[Run], now: DateTime<Local>) -> bool {
+    let Schedule::Random(random) = &slot.schedule else { return false };
+    if slot.next_due.is_some() {
+        return false;
+    }
+    let mine: Vec<&Run> = runs.iter().filter(|r| r.job_id == slot.job.id && r.due_at.is_some()).collect();
+    if mine.iter().any(|r| !r.status.is_finished()) {
+        return false;
+    }
+    // A run that was skipped or canceled in the queue never started.
+    let ran = || mine.iter().filter_map(|r| r.started_at.map(|at| (at, r.ended_at)));
+    let started: Vec<DateTime<Local>> = ran().map(|(at, _)| at.with_timezone(&Local)).collect();
+    let last_end = ran().filter_map(|(_, end)| end).max().map(|end| end.with_timezone(&Local));
+    slot.next_due = random.pick(&now, last_end.as_ref(), &started, roll());
+    if let Some(next) = slot.next_due {
+        log!("job {}: its next time is {}, chosen at random", slot.job.id, next.format("%Y-%m-%d %H:%M"));
+    }
+    slot.next_due.is_some()
+}
+
+/// `choose_random` for every job that is on.
+fn choose_all_random(st: &mut State, now: DateTime<Local>) -> bool {
+    let State { jobs, runs, .. } = st;
+    let mut chosen = false;
+    for slot in jobs.values_mut().filter(|s| s.job.enabled) {
+        chosen |= choose_random(slot, runs, now);
+    }
+    chosen
 }
 
 /// A SIGTERM time so old that the scheduler sends SIGKILL at its next look.

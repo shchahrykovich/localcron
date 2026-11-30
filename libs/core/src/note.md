@@ -37,8 +37,13 @@ The MCP server `{{CLI}}` has these tools. The CLI `{{CLI}}` does the same
    `@at 2026-11-05 09:00`, or a time from now: `@in 20m`, `@in 1h30m`,
    `@in 45s` (saved as `@at`). A job that runs once is removed after its
    run; the run and its log stay (`list_runs`, `get_run_log`). `@always`
-   keeps a program running: see Monitors below. Call `preview_schedule`
-   when you are not sure.
+   keeps a program running: see Monitors below. Random times:
+   `@random 1/day` is once a day, `@random 4/day gap 3h` is 4 times a day
+   with at least 3 hours from the end of a run to the start of the next,
+   and `@random 4/day gap 3h 09:00-21:00` keeps the runs in that part of
+   the day. LocalCron chooses the next time when a run ends: the job's
+   `next_run` has it, and `preview_schedule` has no list of times. Call
+   `preview_schedule` when you are not sure.
 3. Choose the `kind`:
    - `claude`: `prompt` is the task. It runs `claude -p <prompt>` in `dir`.
      The run has no person to approve tools, so a tool that needs approval is

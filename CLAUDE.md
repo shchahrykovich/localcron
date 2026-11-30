@@ -37,7 +37,8 @@ LocalCron.app (Swift) ───────────────────�
                                                                        run thread ─ spawn ─► process group (claude -p / codex exec / $SHELL -c)
 ```
 
-- `libs/core`: `schedule.rs` (cron parser, `next_after`, `describe`),
+- `libs/core`: `schedule.rs` (cron parser, `next_after`, `describe`, and
+  `Random::pick` for `@random`),
   `job.rs` (fields, validation, argv), `run.rs`, `api.rs` (socket types and
   `METHODS`), `instance.rs`, `paths.rs`, `note.md` (the agent note, also the
   MCP instructions), `help.md` (the help page for people, which ends with
@@ -79,6 +80,18 @@ LocalCron.app (Swift) ───────────────────�
   and why it stopped, in memory only, so monitors start with the daemon.
   A monitor's run has no deadline and takes no `max_concurrent` place.
   A save that changes its `secret_scope`, or Turn Off, cancels its run.
+  Random times (`@random 4/day gap 3h 09:00-21:00`): the schedule has no
+  list of times, so `next_after` is None. `choose_random` gives a random
+  job that is on and has no queued or running run of its schedule its next
+  time (`Random::pick`): the first of the random points the day still
+  owes, no sooner than the gap after the end of the last run. It runs when
+  a run ends (`after_random_run`, with a line in the run log), when the
+  job is saved or turned on, and in every `tick`, which covers a time that
+  started no run (paused, missed, skipped). The time is `Slot.next_due`
+  and is kept in `jobs.json` (`chosen`), so a restart does not choose
+  again; it is removed there when a run takes it. Only runs with `due_at`
+  count for the day and the gap: Run Now is outside the schedule. The same
+  schedule keeps its time (`next_again`).
   Tokens: a claude run gets `--session-id <uuid>` (not when its `args`
   choose a session); when a claude or codex run ends, `usage.rs` finds its
   session file (`~/.claude/projects/*/<uuid>.jsonl` with subagents, or the

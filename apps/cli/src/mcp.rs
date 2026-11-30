@@ -33,6 +33,9 @@ pub struct AddJobArgs {
     /// 09:00, "30 8 * * mon-fri" weekdays at 08:30. Also @hourly, @daily, @weekly, @monthly, or once: "@at 2026-11-05 09:00",
     /// or a time from now: "@in 20m", "@in 1h30m", "@in 45s". A job that runs once is removed after its run; its run stays.
     /// "@always" makes a monitor: it runs all the time and starts again when its run ends (see restart_on).
+    /// Random times: "@random 1/day" once a day, "@random 4/day gap 3h" 4 times a day with at least 3 hours from the end
+    /// of a run to the next start, "@random 4/day gap 3h 09:00-21:00" only in that part of the day. LocalCron chooses
+    /// the next time when a run ends: next_run has it.
     pub schedule: String,
     /// "claude" (runs `claude -p <prompt>`), "codex" (runs `codex exec <prompt>`) or "shell" (runs command).
     pub kind: String,
@@ -359,7 +362,7 @@ canceled, skipped), trigger (schedule, catch_up, manual, early), times, exit cod
     }
 
     #[tool(description = "Check a schedule before adding a job: the schedule in words and its next run times, or \
-why it is not valid.")]
+why it is not valid. A random schedule (@random) has no list of times: its next time is chosen when a run ends.")]
     async fn preview_schedule(&self, Parameters(args): Parameters<PreviewArgs>) -> Result<CallToolResult, ErrorData> {
         Ok(self.call("preview_schedule", PreviewScheduleParams { schedule: args.schedule, count: args.count }).await)
     }

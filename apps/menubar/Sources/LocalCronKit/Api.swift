@@ -181,6 +181,13 @@ public struct Restart: Codable, Equatable, Sendable {
 public struct Job: Codable, Equatable, Sendable, Identifiable {
     public static let defaultTimeout: UInt64 = 3600
     public static let always = "@always"
+    public static let random = "@random"
+
+    /// The schedule has random times (`@random 4/day gap 3h`): the daemon
+    /// chooses the next one when a run ends, so it has no list of times.
+    public static func isRandom(_ schedule: String) -> Bool {
+        schedule.trimmingCharacters(in: .whitespaces).lowercased().hasPrefix(random)
+    }
 
     /// a-z, 0-9 and '-': `weekly-deps-check`.
     public var id: String
@@ -297,6 +304,9 @@ public struct Job: Codable, Equatable, Sendable, Identifiable {
 
     /// A monitor: the schedule `@always`.
     public var isMonitor: Bool { schedule.trimmingCharacters(in: .whitespaces).lowercased() == Self.always }
+
+    /// Random times: the schedule `@random …`.
+    public var isRandom: Bool { Self.isRandom(schedule) }
 }
 
 /// What a monitor is doing now.

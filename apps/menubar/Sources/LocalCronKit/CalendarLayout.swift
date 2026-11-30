@@ -72,12 +72,17 @@ public enum PlannedTimes {
     /// The times of each schedule from the job's next run on. The schedule
     /// alone does not know that a run early took a time (`run_job` with
     /// `early`): the daemon's next run does. A job with no next run keeps no
-    /// time.
-    public static func from(_ times: [String: [Date]], next: [String: Date]) -> [String: [Date]] {
-        times.reduce(into: [:]) { out, item in
+    /// time. A job in `random` (`@random`) has no list of times: its next
+    /// run, which the daemon chose, is the one time known.
+    public static func from(_ times: [String: [Date]], next: [String: Date], random: Set<String> = []) -> [String: [Date]] {
+        var out: [String: [Date]] = times.reduce(into: [:]) { out, item in
             guard let first = next[item.key] else { return }
             out[item.key] = item.value.filter { $0.timeIntervalSince(first) > -1 }
         }
+        for id in random {
+            out[id] = next[id].map { [$0] }
+        }
+        return out
     }
 }
 

@@ -88,7 +88,8 @@ final class AppModel {
         let next = jobs.reduce(into: [String: Date]()) { out, job in
             if let at = job.nextRun.flatMap(ApiDate.parse) { out[job.id] = at }
         }
-        return PlannedTimes.from(scheduleTimes, next: next)
+        let random = Set(jobs.filter { $0.job.enabled && $0.job.isRandom }.map(\.id))
+        return PlannedTimes.from(scheduleTimes, next: next, random: random)
     }
     private var scheduleTimes: [String: [Date]] = [:]
     private var plannedFor: [String: String] = [:]

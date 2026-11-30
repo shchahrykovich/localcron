@@ -162,6 +162,8 @@ pub struct JobView {
     pub job: Job,
     /// The schedule in plain English: "At 09:00 on Wednesday".
     pub schedule_text: String,
+    /// For a random job (`@random`): the time the daemon chose; none while
+    /// its run is queued or running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_run: Option<DateTime<FixedOffset>>,
     /// The newest finished run.
@@ -341,6 +343,8 @@ pub struct PreviewScheduleParams {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreviewScheduleResult {
     pub description: String,
+    /// Empty for `@always` and `@random`, which have no list of times, and
+    /// for a schedule that never runs again.
     pub next: Vec<DateTime<FixedOffset>>,
 }
 

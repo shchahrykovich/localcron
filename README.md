@@ -14,6 +14,8 @@ LocalCron's MCP server. On Wednesday at 9, LocalCron starts
 - Runs jobs on a cron schedule in local time (`0 9 * * wed`), or once:
   at a time (`@at 2026-11-05 09:00`) or after a delay (`@in 20m`). A job
   that runs once is removed after its run; the run and its log stay.
+- Runs a job at random times (`@random 4/day gap 3h`): so many runs a day,
+  at least that long apart. LocalCron chooses the next time when a run ends.
 - Keeps a program running as a monitor (`@always`): it starts again when
   it ends, on every end, on failure only or on success only, with a wait
   that grows, at most N restarts in a row, and exit codes that stop it.
@@ -98,6 +100,9 @@ Five fields in local time: `minute hour day-of-month month day-of-week`.
 | `@daily`, `@weekly`, `@hourly` | Short forms |
 | `@at 2026-11-05 09:00` | Once |
 | `@in 20m`, `@in 1h30m`, `@in 45s` | Once, that long from now (saved as `@at`) |
+| `@random 1/day` | Once a day at a random time |
+| `@random 4/day gap 3h` | 4 times a day at random times, at least 3 hours apart |
+| `@random 4/day gap 3h 09:00-21:00` | The same, only between 09:00 and 21:00 |
 | `@always` | A monitor: runs all the time, and starts again when its run ends |
 
 When both day-of-month and day-of-week are set, a day matches if either one
